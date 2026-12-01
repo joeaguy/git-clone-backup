@@ -331,6 +331,7 @@ t_bare() {
   for w in wt-a clone/in; do same "$w"; done
 }
 
+skip() { [ -z "${REQUIRE_REFTABLE:-}" ] || fail "$1"; echo "skipped: $1"; }
 has_reftable() {
   git init -q "$1" && [ "$(git -C "$1" config extensions.refstorage)" = reftable ]
 }
@@ -338,7 +339,7 @@ has_reftable() {
 t_reftable() {
   export GIT_DEFAULT_REF_FORMAT=reftable
   mkdir -p "$1"
-  has_reftable "$1/probe" 2>/dev/null || { echo "skipped: needs git 2.45"; return 0; }
+  has_reftable "$1/probe" 2>/dev/null || { skip "needs git 2.45"; return 0; }
   local u
   for u in clean everything worktrees rebase bisect submodule nested bare detached reflog_only \
            unborn_detached origin_rewritten; do
@@ -364,7 +365,7 @@ t_reftable() {
 
 t_reftable_mixed() {     # each repository keeps its own format
   mkdir -p "$1"
-  (export GIT_DEFAULT_REF_FORMAT=reftable; has_reftable "$1/probe" 2>/dev/null) || { echo "skipped: needs git 2.45"; return 0; }
+  (export GIT_DEFAULT_REF_FORMAT=reftable; has_reftable "$1/probe" 2>/dev/null) || { skip "needs git 2.45"; return 0; }
   export GIT_DEFAULT_REF_FORMAT=files
   new_clone "$1"; GIT_DEFAULT_REF_FORMAT=reftable git clone -q "file://$D/origin" nest
   (cd nest; commit a n; echo s >c; git stash -q)

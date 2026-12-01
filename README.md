@@ -82,7 +82,8 @@ patches may contain the old version of a file. `--no-patches` leaves them out.
 ## Tests
 
 `tests/run.sh` round-trips clones in many states and compares the results.
-`BASH_UNDER_TEST=/path/to/bash` selects another Bash.
+`BASH_UNDER_TEST=/path/to/bash` selects another Bash. `tests/lint.sh` runs ShellCheck.
+GitHub Actions runs both on Linux, macOS, Bash 3.2 and an old git.
 
 ## License
 

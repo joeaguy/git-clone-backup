@@ -1,0 +1,84 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck --version && tests/lint.sh
+
+  native:
+    name: ${{ matrix.os }}, ${{ matrix.refs }} refs
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        refs: [files, reftable]
+    env:
+      GIT_DEFAULT_REF_FORMAT: ${{ matrix.refs }}
+      REQUIRE_REFTABLE: 1
+      # The system Bash; on macOS that is 3.2.
+      BASH_UNDER_TEST: /bin/bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+        env:
+          GIT_DEFAULT_REF_FORMAT: files
+      - run: /bin/bash tests/run.sh
+
+  container:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Bash 3.2, bsdtar, busybox
+            image: bash:3.2
+            packages: git libarchive-tools
+            setup: ln -s /usr/bin/bsdtar /usr/local/bin/tar
+          - name: Old git (2.30)
+            image: alpine:3.13
+            packages: git bash tar
+            setup: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run tests as an unprivileged user
+        env:
+          IMAGE: ${{ matrix.image }}
+          PACKAGES: ${{ matrix.packages }}
+          SETUP: ${{ matrix.setup }}
+        run: |
+          docker run --rm -e PACKAGES -e SETUP -v "$PWD:/w:ro" "$IMAGE" sh -ec '
+            apk add -q --no-cache $PACKAGES
+            eval "$SETUP"
+            adduser -D tester
+            su tester -c "bash /w/tests/run.sh"
+          '
