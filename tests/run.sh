@@ -18,6 +18,10 @@ git config --global user.email test@example.com
 git config --global init.defaultBranch main
 git config --global protocol.file.allow always
 git config --global advice.detachedHead false
+# Background maintenance would change clones while they are being compared. Run
+# it in the foreground rather than turn it off, so the tool must still avoid it.
+git config --global maintenance.autoDetach false
+git config --global gc.autoDetach false
 
 fail() { echo "    FAIL: $*"; exit 1; }
 ok() { "$@" || fail "$*"; }
