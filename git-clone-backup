@@ -1,0 +1,1284 @@
+#!/usr/bin/env bash
+#
+# git-clone-backup - back up everything in a git clone that its remotes cannot
+# give back, plus a script that re-clones and restores it.
+#
+# Works with Bash 3.2+, GNU or BSD userland, git 2.29+. See README.md.
+
+set -euo pipefail
+export LC_ALL=C COPYFILE_DISABLE=1 GIT_OPTIONAL_LOCKS=0
+umask 077
+
+VERSION=1.0.0
+PROG=git-clone-backup
+
+usage() {
+  cat <<'EOF'
+Usage: git-clone-backup [options] [REPO]
+
+Back up the parts of a git clone that cannot be fetched from its remotes.
+REPO is any directory in the clone or one of its worktrees (default: .).
+
+Options:
+  -o, --output DIR      where to write the archive and restore script
+                        (default: current directory, or the directory that
+                        contains the clone when run from inside it)
+      --no-ignored      leave out files ignored by .gitignore
+      --no-reflogs      leave out reflogs (stashes are always kept)
+      --origin NAME     remote to treat as the origin (default: origin)
+      --offline         do not contact remotes; trust local remote-tracking refs
+      --allow-secrets   do not ask before archiving likely credentials
+      --verify          restore into a temporary directory and compare
+  -n, --dry-run         print the summary; keep nothing
+  -h, --help            show this help
+      --version         show the version
+
+Exit status: 0 success; 1 error, no backup; 2 backup written but incomplete
+(see the warnings).
+EOF
+}
+
+die() { printf '%s: error: %s\n' "$PROG" "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*" >&2; }
+clean_text() { tr '\001-\010\013-\037\177' '?'; }       # no terminal escapes
+redact() { sed -E 's#(://)[^/@[:space:]]+@#\1***@#g'; }
+nul_lines() { tr '\n\000' '?\n' <"$1"; }                # NUL list -> safe lines
+count_nul() { tr -dc '\000' <"$1" | wc -c | tr -d ' '; }
+count_lines() { wc -l <"$1" | tr -d ' '; }
+hex_names() { grep -hoE '[0-9a-f]{40}([0-9a-f]{24})?' "$@" 2>/dev/null || true; }
+
+WARN_FILE='' INCOMPLETE=0
+warn() { say "$PROG: warning: $*"; printf '%s\n' "$*" | redact >>"$WARN_FILE"; }
+omit() { INCOMPLETE=1; warn "NOT BACKED UP: $*"; }
+
+abs_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
+
+# relpath FROM TO - both absolute and physical
+relpath() {
+  local from=${1%/} to=$2 up=''
+  while [ -n "$from" ] && [ "$to" != "$from" ] && [ "${to#"$from"/}" = "$to" ]; do
+    from=${from%/*} up=../$up
+  done
+  if [ "$to" = "$from" ]; then to=''; else to=${to#"$from"/}; fi
+  to=$up$to
+  to=${to%/}
+  printf '%s' "${to:-.}"
+}
+
+inside() { [ "$1" = "$2" ] || [ "${1#"${2%/}"/}" != "$1" ]; }   # inside PATH DIR
+
+# ---------------------------------------------------------------- options
+
+OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 OFFLINE=0 SECRETS=0 VERIFY=0 DRY=0
+set_repo() { [ -z "$REPO" ] || die "too many arguments"; REPO=$1; }
+while [ $# -gt 0 ]; do
+  case $1 in
+    -o|--output) [ $# -ge 2 ] || die "$1 needs a directory"; OUT=$2; shift ;;
+    --output=*) OUT=${1#*=} ;;
+    --origin) [ $# -ge 2 ] || die "$1 needs a name"; ORIGIN=$2; shift ;;
+    --origin=*) ORIGIN=${1#*=} ;;
+    --no-ignored) IGNORED=0 ;;
+    --no-reflogs) REFLOGS=0 ;;
+    --offline) OFFLINE=1 ;;
+    --allow-secrets) SECRETS=1 ;;
+    --verify) VERIFY=1 ;;
+    -n|--dry-run) DRY=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --version) echo "$PROG $VERSION"; exit 0 ;;
+    -*) die "unknown option: $1 (try --help)" ;;
+    *) set_repo "$1" ;;
+  esac
+  shift
+done
+REPO=${REPO:-.}
+
+command -v git >/dev/null || die "git not found"
+git_ver=$(git --version | sed -E 's/[^0-9]*([0-9]+)\.([0-9]+).*/\1 \2/')
+[ "${git_ver% *}" -gt 2 ] || { [ "${git_ver% *}" -eq 2 ] && [ "${git_ver#* }" -ge 29 ]; } ||
+  die "git 2.29 or newer is required"
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
+sha256() {
+  if command -v sha256sum >/dev/null; then sha256sum <"$1"; else shasum -a 256 <"$1"; fi | cut -d' ' -f1
+}
+
+# ---------------------------------------------------------------- locate repo
+
+start=$(abs_dir "$REPO") || die "no such directory: $REPO"
+common=$(git -C "$start" rev-parse --git-common-dir) || die "not a git repository: $start"
+common=$(cd "$start" && abs_dir "$common") || die "cannot resolve the git directory"
+[ -z "$(git config -f "$common/config" core.worktree || true)" ] ||
+  die "repositories with core.worktree set are not supported (for a submodule, back up its superproject)"
+
+if [ "$(git config -f "$common/config" --type=bool core.bare || echo false)" = true ]; then
+  main_root=''
+elif [ "${common##*/}" = .git ]; then
+  main_root=${common%/.git}
+else
+  gd=$(git -C "$start" rev-parse --absolute-git-dir)
+  [ "$(abs_dir "$gd")" = "$common" ] || die "run this from the main worktree (separate git directory)"
+  main_root=$(abs_dir "$(git -C "$start" rev-parse --show-toplevel)")
+fi
+TOP=${main_root:-$common}
+git config -f "$common/config" --get-all "remote.$ORIGIN.url" >/dev/null ||
+  die "no remote named '$ORIGIN'; use --origin NAME"
+
+if [ -z "$OUT" ]; then
+  OUT=$(pwd -P)
+  if inside "$OUT" "$TOP" || inside "$OUT" "$common"; then OUT=$(dirname "$TOP"); fi
+fi
+check_outside() {
+  ! inside "$OUT" "$1" || die "output directory $OUT is inside the repository ($1); use -o"
+}
+[ -d "$OUT" ] || mkdir -p -- "$OUT" || die "cannot create $OUT"
+OUT=$(abs_dir "$OUT")
+check_outside "$TOP"
+check_outside "$common"
+
+NAME=$(basename "$TOP")-$(date +%Y%m%d-%H%M%S)
+for f in "$OUT/$NAME.tar.gz" "$OUT/$NAME.restore.sh"; do
+  [ ! -e "$f" ] || die "$f already exists"
+done
+WORK=$(mktemp -d "$OUT/.$PROG.XXXXXX") || die "cannot write to $OUT"
+DONE=0
+cleanup() {
+  rm -rf -- "${WORK:?}"
+  [ "$DONE" = 1 ] || rm -f -- "${OUT:?}/${NAME:?}.tar.gz" "${OUT:?}/${NAME:?}.restore.sh"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+STAGE=$WORK/$NAME
+TMP=$WORK/tmp
+mkdir -p "$STAGE/repos" "$TMP/empty"
+WARN_FILE=$TMP/warnings
+: >"$WARN_FILE"
+: >"$TMP/secrets"
+MARKER=$TMP/marker
+: >"$MARKER"
+
+# ---------------------------------------------------------------- git wrappers
+
+# Objects created here go to a scratch store; the source is never written to.
+xgit() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 \
+    -c maintenance.auto=false -c core.splitIndex=false \
+    -c sparse.expectFilesOutsideOfPatterns=true -c core.logAllRefUpdates=false "$@"
+}
+# In the repository being captured.
+gd() {
+  (cd "$R_BASE" && GIT_DIR=$R_GITDIR GIT_WORK_TREE=${R_ROOT:-$TMP/empty} \
+    GIT_OBJECT_DIRECTORY=$R_ODB xgit "$@")
+}
+# In the worktree being captured, against a copy of its index.
+gw() {
+  (cd "$W_ROOT" && GIT_DIR=$W_ADMIN GIT_WORK_TREE=$W_ROOT GIT_INDEX_FILE=$W_IDX \
+    GIT_OBJECT_DIRECTORY=$R_ODB xgit "$@")
+}
+
+# ---------------------------------------------------------------- worktrees
+
+# True if $1 (relative to cwd) exists and no parent directory is a symlink.
+really_exists() {
+  local p=$1
+  [ -e "$p" ] || [ -L "$p" ] || return 1
+  while [ "$p" != "${p%/*}" ]; do
+    p=${p%/*}
+    [ ! -L "$p" ] || return 1
+  done
+}
+
+# Is $1 equal to, or below, one of the SKIP roots?
+SKIP=() RAW=()
+skipped() {
+  local s
+  for s in ${SKIP[@]+"${SKIP[@]}"}; do
+    case $1 in "$s"|"$s"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+gitfile_target() { # DIR - physical path its .git file points to
+  local t
+  t=$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null | head -1) || return 1
+  [ -n "$t" ] || return 1
+  (cd "$1" && abs_dir "$t")
+}
+
+# Sort every ".git" below the worktree into: handled elsewhere, a nested
+# repository to queue, or junk to copy verbatim. Fills SKIP and RAW.
+find_nested() {
+  local out=$1 queue=$2 d target root p known
+  SKIP=() RAW=()
+  (cd "$W_ROOT" && find . -path ./.git -prune -o -name .git -prune -print0) \
+    >"$out/dotgit.z" 2>"$out/find.err" || true
+  : >"$out/dotgit"
+  while IFS= read -r -d '' p; do
+    case $p in
+      *$'\n'*) omit "nested repository with a newline in its path: $p" ;;
+      *) printf '%s\n' "${p%/.git}" >>"$out/dotgit" ;;
+    esac
+  done <"$out/dotgit.z"
+  sort -o "$out/dotgit" "$out/dotgit"
+  while IFS= read -r d; do
+    if skipped "$d"; then continue; fi
+    root=$(abs_dir "$W_ROOT/$d") || continue
+    if [ -f "$root/.git" ]; then
+      target=$(gitfile_target "$root") || target=''
+      known=0
+      for p in "${OWNED[@]}"; do
+        if [ "$p" = "$target" ]; then known=1; fi
+      done
+      if [ $known = 1 ]; then SKIP+=("$d"); continue; fi
+    elif target=$(git -C "$root" rev-parse --absolute-git-dir 2>/dev/null) &&
+         [ "$(abs_dir "$target")" = "$root/.git" ] &&
+         [ -z "$(git config -f "$root/.git/config" core.worktree || true)" ]; then
+      SKIP+=("$d")
+      if [ $IGNORED = 0 ] && gw check-ignore -q -- "${d#./}"; then continue; fi
+      if [ "$queue" = 1 ]; then
+        [ -n "$(git config -f "$root/.git/config" --get-regexp '^remote\..*\.url$' || true)" ] ||
+          warn "nested repository ${d#./} has no remote; its whole history is included"
+        enqueue nested "$root/.git" "$root" - .
+      fi
+      continue
+    fi
+    # Not a repository we can re-clone: keep the files as they are.
+    SKIP+=("$d")
+    if [ $IGNORED = 0 ] && gw check-ignore -q -- "${d#./}"; then continue; fi
+    [ "$queue" = 0 ] || warn "copied verbatim (its .git is not a usable clone): $root"
+    RAW+=("$d")
+  done <"$out/dotgit"
+}
+
+add_include() {
+  if [ -L "$1" ] || [ -r "$1" ]; then printf './%s\0' "$1"
+  else printf './%s\0' "$1" >&3; fi
+}
+
+# Files git calls unmodified may still differ in bytes from a fresh checkout,
+# e.g. LF files in a core.autocrlf=true clone. List those, NUL-terminated.
+# Files with a filter driver (such as LFS) are left to the filter.
+list_converted() {
+  local out=$1 line p attr val all=0 last='' hit=0 filtered=0
+  case $(gw config core.autocrlf || true) in ''|false) ;; *) all=1 ;; esac
+  gw ls-files -s -z | while IFS= read -r -d '' line; do
+    case $line in 100*' 0'$'\t'*) printf '%s\0' "${line#*$'\t'}" ;; esac
+  done >"$out/regular.z"
+  [ -s "$out/regular.z" ] || return 0
+  gw check-attr -z --stdin text crlf eol ident working-tree-encoding filter <"$out/regular.z" >"$out/attrs.z"
+  # "filter" is reported last for each path.
+  while IFS= read -r -d '' p && IFS= read -r -d '' attr && IFS= read -r -d '' val; do
+    if [ "$p" != "$last" ]; then last=$p hit=$all filtered=0; fi
+    case $attr:$val in
+      filter:unspecified|filter:unset) ;;
+      filter:*) filtered=1 ;;
+      *:unspecified|*:unset) ;;
+      *) hit=1 ;;
+    esac
+    if [ "$attr" != filter ] || [ $hit = 0 ] || [ $filtered = 1 ]; then continue; fi
+    case $p in
+      *$'\n'*) if [ -e "$W_ROOT/$p" ]; then printf '%s\0' "$p"; fi ;;
+      *) printf '%s\n' "$p" >>"$out/cand" ;;
+    esac
+  done <"$out/attrs.z"
+  [ -s "$out/cand" ] || return 0
+  nul_pairs "$out/diff.z" | sed 's/^[A-Z]*  //' | sort >"$out/changed"
+  sort "$out/cand" | comm -23 - "$out/changed" >"$out/cand2"
+  mkdir "$out/co"
+  tr '\n' '\000' <"$out/cand2" | gw checkout-index -q -f -z --stdin --prefix="$out/co/" || true
+  while IFS= read -r p; do
+    if [ -f "$out/co/$p" ] && [ -f "$W_ROOT/$p" ] && [ -r "$W_ROOT/$p" ]; then printf '%s\n' "$p"; fi
+  done <"$out/cand2" >"$out/cand3"
+  sed "s#^#./#" "$out/cand3" | gw hash-object --no-filters --stdin-paths >"$out/h1"
+  (cd "$out/co" && sed "s#^#./#" "$out/cand3" | GIT_DIR=$R_GITDIR GIT_WORK_TREE=$out/co xgit hash-object --no-filters --stdin-paths) >"$out/h2"
+  # Keep names intact: select by line number rather than re-reading fields.
+  paste -d ' ' "$out/h1" "$out/h2" | awk '$1 != $2 {print NR}' >"$out/lines"
+  [ ! -s "$out/lines" ] || awk 'NR == FNR {want[$1]; next} FNR in want' "$out/lines" "$out/cand3" | tr '\n' '\000'
+  rm -rf -- "${out:?}/co"
+}
+
+# Write the lists describing how a worktree differs from its index.
+list_worktree() {
+  local out=$1 queue=$2 st p line d
+  mkdir -p "$out"
+  W_IDX=$out/index
+  # cp -p: git relies on the index mtime to detect racily-clean files.
+  [ ! -f "$W_ADMIN/index" ] || cp -p "$W_ADMIN/index" "$W_IDX"
+  find_nested "$out" "$queue"
+
+  # A pristine copy for `status`; W_IDX gets assume-unchanged flags cleared so
+  # hidden changes are found.
+  [ ! -f "$W_IDX" ] || cp -p "$W_IDX" "$out/index.orig"
+  W_STATUS_IDX=$out/index.orig
+  gw ls-files -s -z >"$out/stage.z"
+  gw ls-files -v -z >"$out/flags.z"
+  : >"$out/assume.z"; : >"$out/skipwt.z"
+  while IFS= read -r -d '' line; do
+    case $line in S*|s*) printf '%s\0' "${line#? }" >>"$out/skipwt.z" ;; esac
+    case $line in [a-z]*) printf '%s\0' "${line#? }" >>"$out/assume.z" ;; esac
+  done <"$out/flags.z"
+  if [ -s "$out/assume.z" ]; then
+    gw update-index --no-assume-unchanged -z --stdin <"$out/assume.z"
+  fi
+  if [ -f "$W_IDX" ]; then gw update-index -q --really-refresh >/dev/null 2>&1 || true; fi
+  gw diff-files -z --name-status --ignore-submodules=all >"$out/diff.z"
+  if [ "$queue" = 1 ]; then list_converted "$out" >"$out/eol.z"
+  else cp "${out%.again}/eol.z" "$out/eol.z"; fi
+  gw ls-files -z -o --exclude-standard >"$out/untracked.z"
+  gw ls-files -z -o -i --exclude-standard >"$out/ignored.z"
+
+  (
+    cd "$W_ROOT"
+    exec 3>"$out/unreadable.z" 4>"$out/remove.z" 5>"$out/new.z" 6>"$out/ign.z"
+    while IFS= read -r -d '' st && IFS= read -r -d '' p; do
+      printf '%s\0' "$p" >&4
+      if [ "$st" = D ] || ! really_exists "$p"; then continue; fi
+      if [ -d "$p" ] && [ ! -L "$p" ]; then continue; fi
+      add_include "$p"
+    done <"$out/diff.z"
+    while IFS= read -r -d '' p; do
+      if really_exists "$p"; then add_include "$p"; fi
+    done <"$out/skipwt.z"
+    while IFS= read -r -d '' p; do add_include "$p"; done <"$out/eol.z"
+    while IFS= read -r -d '' p; do
+      case $p in */) continue ;; esac
+      if skipped "./$p"; then continue; fi
+      printf '%s\0' "$p" >&5
+      add_include "$p"
+    done <"$out/untracked.z"
+    if [ $IGNORED = 1 ]; then
+      while IFS= read -r -d '' p; do
+        case $p in */) continue ;; esac
+        if skipped "./$p"; then continue; fi
+        printf '%s\0' "$p" >&6
+        add_include "$p"
+      done <"$out/ignored.z"
+    fi
+    for d in ${RAW[@]+"${RAW[@]}"}; do
+      { find "$d" \( -type f -o -type l -o -type d -empty \) -print0 2>/dev/null || true; } |
+        while IFS= read -r -d '' p; do
+          printf '%s\0' "${p#./}" >&5
+          add_include "${p#./}"
+        done
+    done
+    # Empty directories
+    { find . -name .git -prune -o -type d -empty -print0 2>/dev/null || true; } |
+      while IFS= read -r -d '' p; do
+        if [ "$p" = . ] || skipped "$p"; then continue; fi
+        if [ $IGNORED = 0 ] && gw check-ignore -q -- "${p#./}"; then continue; fi
+        printf '%s\0' "$p"
+      done
+  ) >"$out/include.z"
+  : >"$out/ls"
+  if [ -s "$out/include.z" ]; then
+    (cd "$W_ROOT" && xargs -0 ls -ldn) <"$out/include.z" >"$out/ls" ||
+      die "a file vanished while reading $W_ROOT; try again"
+  fi
+}
+
+# Comparable on both sides; the restore script has the same command.
+wt_status() {
+  (W_IDX=$W_STATUS_IDX; gw -c status.showStash=false -c status.branch=false \
+    status --porcelain=v2 --untracked-files=all 2>/dev/null) || true
+}
+
+is_secret_name() {
+  case ${1##*/} in
+    *.example|*.sample|*.template|*.dist) return 1 ;;
+    .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.jks|*.keystore|id_rsa*|id_ed25519*|id_ecdsa*|\
+    .npmrc|.netrc|.pypirc|.pgpass|.htpasswd|credentials|credentials.*|secrets|secrets.*|\
+    *.tfvars|*.tfstate|service-account*.json) return 0 ;;
+  esac
+  return 1
+}
+
+check_secret_files() {  # LIST DIR; dependency trees are noise
+  local p
+  while IFS= read -r -d '' p; do
+    case $p in */node_modules/*|*/site-packages/*|*/vendor/bundle/*) continue ;; esac
+    if is_secret_name "$p"; then
+      p=$2/${p#./}
+      printf '%s\n' "${p//$'\n'/?}" >>"$TMP/secrets"
+    fi
+  done <"$1"
+}
+
+bytes_of() { awk '/^[-l]/ {s+=$5} END {printf "%.0f", s}' "$1"; }
+human() {
+  awk -v b="$1" 'BEGIN { split("B KB MB GB TB",u," "); i=1
+    while (b>=1024 && i<5) { b/=1024; i++ }
+    printf (i==1 ? "%d %s" : "%.1f %s"), b, u[i] }'
+}
+
+show_list() { # TITLE FILE MAX - indented, capped list for the summary
+  local n
+  n=$(count_lines "$2")
+  [ "$n" -gt 0 ] || return 0
+  printf '    %s (%s):\n' "$1" "$n"
+  head -n "$3" "$2" | sed 's/^/      /'
+  [ "$n" -le "$3" ] || printf '      ... and %s more\n' $((n - $3))
+}
+
+nul_pairs() {
+  local a b
+  while IFS= read -r -d '' a && IFS= read -r -d '' b; do
+    printf '%s  %s\n' "$a" "${b//$'\n'/?}"
+  done <"$1"
+}
+
+# capture_worktree NUMBER ADMIN_REL ADMIN_DIR ROOT
+capture_worktree() {
+  local n=$1 rel=$2 tmp dir=$R_DIR/wt/$1 branch f ops total
+  W_ADMIN=$3 W_ROOT=$4
+  mkdir -p "$dir"
+  tmp=$TMP/r$R_ID/wt$n
+  printf '%s' "$rel" >"$dir/admin"
+  if [ "$rel" != . ]; then
+    f=$(cat "$W_ADMIN/gitdir")
+    case $f in /*) ;; *) printf '%s' "$f" >"$dir/admin_gitdir" ;; esac
+    if [ -f "$W_ROOT/.git" ]; then
+      case $(cat "$W_ROOT/.git") in
+        "gitdir: /"*) ;;
+        *) cat "$W_ROOT/.git" >"$dir/gitfile" ;;
+      esac
+    fi
+  fi
+  relpath "$TOP" "$W_ROOT" >"$dir/path"
+  branch=$(sed 's#^ref: refs/heads/##' "$W_ADMIN/HEAD")
+  grep -q '^ref: ' "$W_ADMIN/HEAD" || branch="detached at $(printf %.12s "$branch")"
+  if [ ! -d "$W_ROOT" ]; then
+    warn "worktree directory is missing, only its git metadata is kept: $W_ROOT"
+    printf '  Worktree %s (DIRECTORY MISSING) [%s]\n' "$(cat "$dir/path")" "$branch"
+    return 0
+  fi
+  : >"$dir/present"
+  list_worktree "$tmp" 1
+  if [ -s "$tmp/unreadable.z" ]; then
+    nul_lines "$tmp/unreadable.z" >"$tmp/unreadable"
+    omit "$(count_lines "$tmp/unreadable") unreadable file(s) in $W_ROOT, first: $(head -1 "$tmp/unreadable")"
+  fi
+  if [ -s "$tmp/find.err" ]; then
+    omit "unreadable directories in $W_ROOT: $(head -3 "$tmp/find.err" | tr '\n' ' ')"
+  fi
+  cp "$tmp/remove.z" "$dir/remove.z"
+  wt_status >"$dir/status"
+  if [ $DRY = 0 ] && [ -s "$tmp/include.z" ]; then
+    (cd "$W_ROOT" && tar --null --no-recursion -cf "$dir/files.tar" -T "$tmp/include.z") ||
+      die "could not archive files in $W_ROOT"
+  fi
+  check_secret_files "$tmp/include.z" "$W_ROOT"
+  total=$(bytes_of "$tmp/ls")
+  TOTAL_BYTES=$((TOTAL_BYTES + total))
+
+  # Summary
+  printf '  Worktree %s [%s]' "$(cat "$dir/path")" "$branch"
+  [ ! -f "$W_ADMIN/locked" ] || printf ' (locked)'
+  printf ' - %s files, %s\n' "$(count_nul "$tmp/include.z")" "$(human "$total")"
+  ops=''
+  for f in MERGE_HEAD:merge CHERRY_PICK_HEAD:cherry-pick REVERT_HEAD:revert \
+           rebase-merge:rebase rebase-apply:rebase/am BISECT_LOG:bisect; do
+    [ ! -e "$W_ADMIN/${f%%:*}" ] || ops="$ops ${f#*:}"
+  done
+  [ -z "$ops" ] || printf '    In progress:%s\n' "$ops"
+  if ! (W_IDX=$W_STATUS_IDX; gw diff-index --cached --name-status -z HEAD -- 2>/dev/null) >"$tmp/staged.z"; then
+    gw ls-files -z | while IFS= read -r -d '' f; do printf 'A\0%s\0' "$f"; done >"$tmp/staged.z"
+  fi
+  nul_pairs "$tmp/staged.z" >"$tmp/staged.txt"
+  nul_pairs "$tmp/diff.z" >"$tmp/diff.txt"
+  nul_lines "$tmp/new.z" >"$tmp/new.txt"
+  nul_lines "$tmp/ign.z" | awk -F/ '{k=$1; if (NF>1) k=$1 "/"; c[k]++}
+    END {for (k in c) print (k ~ /\/$/ ? k " (" c[k] " files)" : k)}' | sort >"$tmp/ign.txt"
+  show_list "Staged changes" "$tmp/staged.txt" 50
+  show_list "Unstaged changes" "$tmp/diff.txt" 50
+  show_list "Untracked files" "$tmp/new.txt" 50
+  show_list "Ignored files, by top-level path" "$tmp/ign.txt" 50
+  if [ $IGNORED = 0 ] && [ -s "$tmp/ignored.z" ]; then
+    printf '    Ignored files left out: %s\n' "$(count_nul "$tmp/ignored.z")"
+  fi
+}
+
+# ---------------------------------------------------------------- objects
+
+# What the remotes advertise: T/base.all (shas) and T/ls.N (per remote).
+find_baseline() {
+  local t=$1 r url f
+  : >"$t/base.all"; : >"$t/ls.map"; : >"$R_DIR/remotes"
+  gd remote >"$t/remotes"
+  while IFS= read -r r; do
+    url=$(gd remote get-url "$r" 2>/dev/null) || continue
+    printf '%s\n' "$r" >>"$R_DIR/remotes"
+    case $url in
+      /*|./*|../*|file://*) warn "remote '$r' of ${R_LABEL} is a local path; restoring needs it to still exist: $url" ;;
+    esac
+    f=$t/ls.$(count_lines "$R_DIR/remotes")
+    if [ $OFFLINE = 1 ]; then
+      gd for-each-ref --format='%(objectname)%09%(refname)' "refs/remotes/$r/" >"$f"
+    elif ! gd ls-remote "$r" >"$f" 2>"$t/err" </dev/null; then
+      sed 's/^/  /' "$t/err" | redact >&2
+      if [ "$R_KIND" = top ] && [ "$r" = "$ORIGIN" ]; then
+        die "cannot contact '$ORIGIN' (use --offline to trust local tracking refs)"
+      fi
+      warn "cannot contact remote '$r' of ${R_LABEL}; commits only it has are included instead"
+      : >"$f"
+      continue
+    fi
+    { grep -v '\^{}$' "$f" || true; } | cut -f1 >>"$t/base.all"
+    if [ "$R_KIND" = top ] && [ "$r" = "$ORIGIN" ]; then cp "$f" "$t/ls.origin"; fi
+    printf '%s\t%s\n' "$f" "$r" >>"$t/ls.map"
+  done <"$t/remotes"
+  sort -u -o "$t/base.all" "$t/base.all"
+}
+
+present_only() {
+  (export GIT_NO_LAZY_FETCH=1; gd cat-file --batch-check='%(objectname) %(objecttype)') |
+    awk '$2 != "missing" && NF == 2 {print $1}'
+}
+
+# rev-list, tolerating absent objects only in partial clones
+MISSING=() ROOTS=()
+walk() { gd rev-list ${MISSING[@]+"${MISSING[@]}"} "$@"; }
+
+local_objects() { # T -> T/local: objects reachable here but not from T/base
+  local t=$1
+  { cat "$t/tips"; sed 's/^/^/' "$t/base"; } >"$t/stdin"
+  walk --objects "${ROOTS[@]}" --stdin <"$t/stdin" >"$t/local.raw" 2>"$t/err" ||
+    { sed 's/^/  /' "$t/err" >&2; return 1; }
+  cut -d' ' -f1 "$t/local.raw" | sort -u >"$t/local"
+}
+
+complete() { # T < tips: is their history complete, down to what remotes have?
+  { cat; sed 's/^/^/' "$1/base"; } | walk --objects --quiet --stdin 2>/dev/null
+}
+
+capture_objects() {
+  local t=$1 f r sha fetched=0
+  ROOTS=(--all --indexed-objects) MISSING=()
+  [ $REFLOGS = 0 ] || ROOTS+=(--reflog)
+  if gd config --get-regexp '^(extensions\.partialclone|remote\..*\.promisor)$' >/dev/null; then
+    MISSING=(--missing=allow-any)
+  fi
+
+  # Things rev-list does not consider: stash entries, operation state, other
+  # worktrees' private refs.
+  gd for-each-ref --format='%(objectname)' >"$t/reftips"
+  if gd rev-parse -q --verify refs/stash >/dev/null; then
+    gd log -g --format=%H refs/stash -- >>"$t/reftips"
+  fi
+  : >"$t/weak.raw"
+  for f in "$R_GITDIR" "$R_GITDIR"/worktrees/*; do
+    [ -d "$f" ] || continue
+    find "$f" -maxdepth 1 -type f \( -name '*_HEAD' -o -name HEAD -o -name AUTO_MERGE -o -name 'BISECT_*' \) \
+      -exec cat {} + >>"$t/weak.raw"
+    for r in rebase-merge rebase-apply sequencer refs/bisect refs/worktree refs/rewritten; do
+      [ ! -d "$f/$r" ] || find "$f/$r" -type f -exec cat {} + >>"$t/weak.raw"
+    done
+  done
+  hex_names "$t/weak.raw" | sort -u | present_only >"$t/weak"
+
+  find_baseline "$t"
+  present_only <"$t/base.all" >"$t/base"
+  sort -u "$t/reftips" >"$t/tips"
+  # Weak tips are not protected from gc; drop any with incomplete history.
+  if [ -s "$t/weak" ]; then
+    if complete "$t" <"$t/weak"; then
+      cat "$t/weak" >>"$t/tips"
+    else
+      while IFS= read -r sha; do
+        if echo "$sha" | complete "$t"; then echo "$sha" >>"$t/tips"; fi
+      done <"$t/weak"
+    fi
+  fi
+
+  local_objects "$t" || die "${R_LABEL} has missing or corrupt objects (try git fsck)"
+
+  # If something looks unpushed, fetch remote refs we lack (into the scratch
+  # store) so history that is merely behind upstream is recognised.
+  if [ -s "$t/local" ] && [ $OFFLINE = 0 ]; then
+    while IFS=$'\t' read -r f r; do
+      awk -F'\t' -v base="$t/base" 'BEGIN {while ((getline sha < base) > 0) have[sha]}
+        $2 ~ /^refs\/(heads|tags)\// && $2 !~ /\^/ && !($1 in have) {print $2}' "$f" >"$t/want"
+      [ -s "$t/want" ] || continue
+      say "Checking $(count_lines "$t/want") newer ref(s) on '$r'..."
+      if gd fetch -q --no-tags --no-prune --no-write-fetch-head --refmap= \
+           --no-recurse-submodules --stdin "$r" <"$t/want"; then
+        fetched=1
+      else
+        if [ "$R_KIND" = top ] && [ "$r" = "$ORIGIN" ]; then die "fetch from '$ORIGIN' failed"; fi
+        warn "fetch from '$r' of ${R_LABEL} failed; commits only it has may be included"
+      fi
+    done <"$t/ls.map"
+    if [ $fetched = 1 ]; then
+      present_only <"$t/base.all" >"$t/base"
+      local_objects "$t" || die "${R_LABEL}: could not compare with remotes"
+    fi
+  fi
+
+  # rev-list only excludes whole commits; also drop individual files and trees
+  # that occur anywhere in fetchable history.
+  cp "$t/local" "$t/pack.list"
+  if [ -s "$t/local" ] && [ -s "$t/base" ]; then
+    if walk --objects --stdin <"$t/base" >"$t/remote.raw" 2>/dev/null; then
+      cut -d' ' -f1 "$t/remote.raw" | sort -u >"$t/remote"
+      comm -23 "$t/local" "$t/remote" >"$t/pack.list"
+    else
+      warn "${R_LABEL}: some advertised objects are incomplete locally; the pack may hold a few fetchable files"
+    fi
+  fi
+  if [ -s "$t/pack.list" ]; then
+    gd pack-objects -q --stdout <"$t/pack.list" >"$R_DIR/objects.pack" || die "pack-objects failed"
+  fi
+
+  # What the remotes must supply at restore time.
+  { walk --boundary "${ROOTS[@]}" --stdin <"$t/stdin" | sed -n 's/^-//p'
+    walk --no-walk "${ROOTS[@]}" --stdin <"$t/tips"
+    cat "$t/reftips"
+  } | sort -u >"$t/need"
+  comm -23 "$t/need" "$t/pack.list" >"$R_DIR/prereqs"
+  if [ ${#MISSING[@]} -gt 0 ]; then : >"$R_DIR/partial"; fi
+  capture_lfs "$t"
+}
+
+# LFS content whose pointer is only in unpushed objects (or the index).
+capture_lfs() {
+  local t=$1 sha oid p
+  if [ -n "$(gd config lfs.storage || true)" ]; then
+    omit "${R_LABEL}: custom lfs.storage is not supported; unpushed LFS content there is not included"
+    return 0
+  fi
+  [ -d "$R_GITDIR/lfs/objects" ] || return 0
+  gd cat-file --batch-check='%(objectname) %(objecttype) %(objectsize)' <"$t/pack.list" |
+    awk '$2 == "blob" && $3 > 100 && $3 < 1024 {print $1}' >"$t/small"
+  : >"$t/lfs.z"
+  while IFS= read -r sha; do
+    gd cat-file blob "$sha" >"$t/blob"
+    oid=$(tr -d '\000' <"$t/blob" | awk 'NR==1 && $0 !~ /^version https:\/\/git-lfs/ {exit}
+      /^oid sha256:[0-9a-f]+$/ {print substr($0, 12); exit}' || true)
+    [ ${#oid} = 64 ] || continue
+    p=./lfs/objects/${oid:0:2}/${oid:2:2}/$oid
+    if [ -f "$R_GITDIR/$p" ]; then printf '%s\0' "$p" >>"$t/lfs.z"
+    else omit "${R_LABEL}: LFS object $oid of an unpushed file is not in local storage"; fi
+  done <"$t/small"
+  if [ -s "$t/lfs.z" ]; then
+    (cd "$R_GITDIR" && tar --null --no-recursion -cf "$R_DIR/lfs.tar" -T "$t/lfs.z") || die "could not archive LFS objects"
+  fi
+}
+
+# Everything else in the git directory: hooks, info, reflogs, HEADs, indexes,
+# operation state, rerere, and data from other tools.
+capture_gitdir() {
+  local t=$1 d prune=(-path ./objects -o -path ./refs -o -path ./packed-refs -o -path ./modules
+    -o -path ./lfs -o -path './worktrees/*/modules' -o -path ./shallow -o -path ./config
+    -o -path ./gc.pid -o -path './fsmonitor--daemon*' -o -path './*.lock' ! -path './*/*')
+  if [ -z "$R_ROOT" ] && [ "$R_KIND" = top ]; then
+    # Bare repository: worktrees are often placed inside it.
+    for d in ${WT_ROOT[@]+"${WT_ROOT[@]}"}; do
+      if inside "$d" "$R_GITDIR"; then prune+=(-o -path "./${d#"$R_GITDIR"/}"); fi
+    done
+  fi
+  cp "$R_GITDIR/config" "$R_DIR/config"
+  [ ! -f "$R_GITDIR/shallow" ] || cp "$R_GITDIR/shallow" "$R_DIR/shallow"
+  if [ $REFLOGS = 0 ]; then
+    prune+=(-o -path ./logs -o -path './worktrees/*/logs')
+  fi
+  (
+    cd "$R_GITDIR"
+    find . \( "${prune[@]}" \) -prune -o \( -type f -o -type l -o -type d \) ! -path . -print0
+    for d in refs/bisect refs/worktree refs/rewritten; do
+      [ ! -d "$d" ] || find "./$d" -type f -print0
+    done
+    if [ $REFLOGS = 0 ] && [ -f logs/refs/stash ]; then printf './logs/refs/stash\0'; fi
+  ) >"$t/gitdir.z"
+  (cd "$R_GITDIR" && tar --null --no-recursion -cf "$R_DIR/gitdir.tar" -T "$t/gitdir.z") ||
+    die "could not archive $R_GITDIR"
+}
+
+capture_refs() { # OUT_REFS OUT_SYMREFS
+  local f
+  gd for-each-ref --format='%(objectname) %(refname) %(symref)' |
+    awk 'NF == 2 && $2 !~ /^refs\/(bisect|worktree|rewritten)\// {print}' >"$1"
+  (cd "$R_GITDIR" && find refs -type f -exec grep -l '^ref: ' {} + || true) | sort |
+    while IFS= read -r f; do
+      printf '%s %s\n' "$f" "$(sed -n 's/^ref: *//p' "$R_GITDIR/$f")"
+    done >"$2"
+}
+
+# ---------------------------------------------------------------- repositories
+
+# Queue of repositories: top level, then submodules and nested clones.
+Q_KIND=() Q_GITDIR=() Q_ROOT=() Q_OWNER=() Q_REL=()
+OWNED=()          # git directories (incl. worktree admin dirs) we handle
+enqueue() {
+  Q_KIND+=("$1") Q_GITDIR+=("$2") Q_ROOT+=("$3") Q_OWNER+=("$4") Q_REL+=("$5")
+  OWNED+=("$2")
+}
+TOTAL_BYTES=0
+
+repo_vars() { # INDEX
+  R_ID=$1 R_KIND=${Q_KIND[$1]} R_GITDIR=${Q_GITDIR[$1]} R_ROOT=${Q_ROOT[$1]}
+  R_BASE=${R_ROOT:-$R_GITDIR} R_DIR=$STAGE/repos/$1 R_ODB=$TMP/r$1/objects
+  R_LABEL=$(relpath "$TOP" "$R_BASE")
+  [ "$R_LABEL" != . ] || R_LABEL="the repository"
+}
+
+# Fills WT_REL, WT_ADMIN, WT_ROOT
+list_worktrees() {
+  local a g real
+  WT_REL=() WT_ADMIN=() WT_ROOT=()
+  if [ -n "$R_ROOT" ]; then WT_REL+=(.) WT_ADMIN+=("$R_GITDIR") WT_ROOT+=("$R_ROOT"); fi
+  for a in "$R_GITDIR"/worktrees/*; do
+    [ -f "$a/gitdir" ] || continue
+    g=$(cat "$a/gitdir")
+    case $g in /*) ;; *) g=$a/$g ;; esac
+    g=${g%/.git}
+    if real=$(abs_dir "$g"); then
+      g=$real
+      # The directory may since have been reused for something else.
+      if [ "$(gitfile_target "$g" || true)" != "$a" ]; then g=$g.missing; fi
+    fi
+    WT_REL+=("worktrees/${a##*/}") WT_ADMIN+=("$a") WT_ROOT+=("$g")
+    check_outside "$g"
+  done
+}
+
+enqueue_modules() {
+  local m h d wt r
+  for m in "$R_GITDIR/modules" "$R_GITDIR"/worktrees/*/modules; do
+    [ -d "$m" ] || continue
+    find "$m" -name objects -prune -o -type f -name HEAD -print >"$TMP/heads"
+    sort -o "$TMP/heads" "$TMP/heads"
+    while IFS= read -r h; do
+      d=${h%/HEAD}
+      [ -d "$d/objects" ] && [ -f "$d/config" ] || continue
+      r=$(git config -f "$d/config" core.worktree ||
+          git config -f "$d/config.worktree" core.worktree 2>/dev/null || true)
+      wt=''
+      if [ -n "$r" ]; then
+        wt=$(cd "$d" && abs_dir "$r") || wt=''
+        if [ -n "$wt" ] && [ "$(gitfile_target "$wt" || true)" != "$d" ]; then wt=''; fi
+      fi
+      enqueue module "$d" "$wt" "$R_ID" "${d#"$R_GITDIR"/}"
+    done <"$TMP/heads"
+  done
+}
+
+summarize_repo() {
+  local t=$1 sha ref up n k f extra
+  printf '\n'
+  case $R_KIND in
+    top) printf 'REPOSITORY\n' ;;
+    module) printf 'SUBMODULE %s%s\n' "$R_LABEL" "$([ -n "$R_ROOT" ] || printf ' (not checked out)')" ;;
+    nested) printf 'NESTED REPOSITORY %s\n' "$R_LABEL" ;;
+  esac
+  printf '  Remotes (URLs recorded; their content is re-fetched on restore):\n'
+  while IFS= read -r k; do
+    printf '    %s  %s\n' "$k" "$(gd remote get-url --all "$k" | tr '\n' ' ' | redact)"
+  done <"$R_DIR/remotes"
+  printf '  Unpushed git objects: %s' "$(count_lines "$t/pack.list")"
+  if [ -f "$R_DIR/objects.pack" ]; then printf ' (%s packed)' "$(human "$(wc -c <"$R_DIR/objects.pack")")"; fi
+  printf '\n'
+  [ ! -f "$R_DIR/lfs.tar" ] || printf '  Unpushed LFS objects: %s\n' "$(count_nul "$t/lfs.z")"
+  [ ! -f "$R_DIR/shallow" ] || printf '  Shallow clone\n'
+  [ ! -f "$R_DIR/partial" ] || printf '  Partial clone\n'
+
+  gd for-each-ref --format='%(objectname) %(refname) %(upstream:short)' refs/heads >"$t/heads"
+  printf '  Local branches (%s):\n' "$(count_lines "$t/heads")"
+  sed 's/^/^/' "$t/base" >"$t/neg"
+  while read -r sha ref up; do
+    n=0 extra=''
+    if grep -qx "$sha" "$t/pack.list"; then
+      n=$(walk --count "$sha" --stdin <"$t/neg")
+      extra=" - $n unpushed commit(s)"
+    fi
+    printf '    %s%s%s\n' "${ref#refs/heads/}" "${up:+ -> $up}" "$extra"
+    if [ "$n" != 0 ]; then
+      walk --max-count=20 --no-commit-header --date=short --format='        %h %ad %s' "$sha" --stdin <"$t/neg" 2>/dev/null ||
+        walk --max-count=20 --oneline "$sha" --stdin <"$t/neg" | sed 's/^/        /'
+      [ "$n" -le 20 ] || printf '        ... and %s more\n' $((n - 20))
+    fi
+  done <"$t/heads"
+
+  if [ -f "$t/ls.origin" ] && [ $OFFLINE = 0 ]; then
+    tr '\t' ' ' <"$t/ls.origin" | sort -u >"$t/ls.o"
+    gd for-each-ref --format='%(objectname) %(refname)' refs/tags refs/notes refs/replace | sort |
+      comm -23 - "$t/ls.o" | cut -d' ' -f2 >"$t/localtags"
+    show_list "Tags, notes and replace refs not on $ORIGIN" "$t/localtags" 50
+  fi
+  : >"$t/stashes"
+  if gd rev-parse -q --verify refs/stash >/dev/null; then
+    gd log -g --format='%gd %gs' refs/stash -- >"$t/stashes"
+  fi
+  show_list "Stashes" "$t/stashes" 50
+  if [ -d "$R_GITDIR/hooks" ]; then
+    find "$R_GITDIR/hooks" -type f ! -name '*.sample' | sed 's#.*/##' | sort >"$t/hooks"
+    show_list "Hooks" "$t/hooks" 50
+  fi
+  for f in exclude attributes sparse-checkout grafts; do
+    if [ -f "$R_GITDIR/info/$f" ] && grep -qv '^#' "$R_GITDIR/info/$f"; then echo "info/$f"; fi
+  done >"$t/info"
+  show_list "Local git info files" "$t/info" 10
+  if [ $REFLOGS = 1 ] && [ -d "$R_GITDIR/logs" ]; then
+    printf '    Reflogs: %s\n' "$(find "$R_GITDIR/logs" -type f | wc -l | tr -d ' ')"
+  fi
+  git config -f "$R_DIR/config" --list | redact |
+    sed -E 's/^([^=]*(extraheader|token|password|passwd|secret|credential)[^=]*)=.*/\1=***/' >"$t/cfg"
+  show_list "Configuration" "$t/cfg" 100
+}
+
+check_config() { # secrets in config, and paths that leave the repository
+  local k f
+  git config -f "$R_DIR/config" --name-only --list | sort -u >"$TMP/keys"
+  while IFS= read -r k; do
+    f=$(git config -f "$R_DIR/config" "$k" || true)
+    case $k in
+      *extraheader|*token|*password|*passwd|*secret) ;;
+      credential.*helper) case $f in *assword*|*token*) ;; *) continue ;; esac ;;
+      core.hookspath|core.excludesfile|core.attributesfile|include.path|commit.template)
+        case $f in
+          /*|'~'*) warn "${R_LABEL}: config $k points outside the repository; that target is not included: $f" ;;
+        esac
+        continue ;;
+      *) continue ;;
+    esac
+    printf 'git config %s (%s)\n' "$k" "$R_LABEL" >>"$TMP/secrets"
+  done <"$TMP/keys"
+  if git config -f "$R_DIR/config" --list | grep -qE '://[^/@:]+:[^/@]+@|https?://[^/@]+@'; then
+    printf 'credentials or user name in a URL in git config (%s)\n' "$R_LABEL" >>"$TMP/secrets"
+  fi
+}
+
+capture_repo() {
+  local i=$1 t w f
+  repo_vars "$i"
+  t=$TMP/r$i
+  say "Reading ${R_LABEL}..."
+  mkdir -p "$R_DIR/wt" "$R_ODB/info" "$R_ODB/pack"
+  abs_dir "$R_GITDIR/objects" >"$R_ODB/info/alternates"
+  [ "$(git config -f "$R_GITDIR/config" extensions.refstorage || true)" != reftable ] ||
+    die "${R_LABEL} uses the reftable ref format, which is not supported yet"
+  for f in "$R_GITDIR"/*.lock; do
+    [ ! -e "$f" ] || warn "lock file present (git running, or crashed?): $f"
+  done
+  printf '%s' "$R_KIND" >"$R_DIR/kind"
+  printf '%s' "${Q_OWNER[$i]}" >"$R_DIR/owner"
+  printf '%s' "${Q_REL[$i]}" >"$R_DIR/gitdir_rel"
+  [ -z "$R_ROOT" ] || relpath "$TOP" "$R_ROOT" >"$R_DIR/root_rel"
+  git config -f "$R_GITDIR/config" extensions.objectformat >"$R_DIR/objfmt" || echo sha1 >"$R_DIR/objfmt"
+
+  list_worktrees
+  for w in ${WT_ADMIN[@]+"${WT_ADMIN[@]}"}; do OWNED+=("$w"); done
+  [ "$R_KIND" = module ] || enqueue_modules
+
+  capture_refs "$R_DIR/refs" "$R_DIR/symrefs"
+  capture_objects "$t"
+  capture_gitdir "$t"
+  check_config
+  summarize_repo "$t" >"$t/summary"
+  w=0
+  while [ $w -lt ${#WT_ADMIN[@]} ]; do
+    capture_worktree $w "${WT_REL[$w]}" "${WT_ADMIN[$w]}" "${WT_ROOT[$w]}" >>"$t/summary"
+    w=$((w + 1))
+  done
+}
+
+# Nothing may have changed while we were reading.
+check_unchanged() {
+  local i=0 w p t
+  while [ $i -lt ${#Q_KIND[@]} ]; do
+    repo_vars $i
+    t=$TMP/r$i
+    capture_refs "$t/refs2" "$t/symrefs2"
+    for p in refs symrefs; do
+      cmp -s "$t/${p}2" "$R_DIR/$p" || die "$p of ${R_LABEL} changed during the backup; try again"
+    done
+    cmp -s "$R_GITDIR/config" "$R_DIR/config" || die "config of ${R_LABEL} changed during the backup; try again"
+    list_worktrees
+    w=0
+    while [ $w -lt ${#WT_ADMIN[@]} ]; do
+      W_ADMIN=${WT_ADMIN[$w]} W_ROOT=${WT_ROOT[$w]}
+      if [ -d "$W_ROOT" ]; then
+        list_worktree "$t/wt$w.again" 0
+        for p in remove.z include.z ls stage.z flags.z; do
+          cmp -s "$t/wt$w/$p" "$t/wt$w.again/$p" || die "$W_ROOT changed during the backup; try again"
+        done
+        (cd "$W_ROOT" && while IFS= read -r -d '' p; do
+          if [ -f "$p" ] && [ ! -L "$p" ] && [ "$p" -nt "$MARKER" ]; then
+            die "$W_ROOT/$p changed during the backup; try again"
+          fi
+        done <"$t/wt$w/include.z")
+      fi
+      w=$((w + 1))
+    done
+    i=$((i + 1))
+  done
+}
+
+# ---------------------------------------------------------------- run
+
+enqueue top "$common" "$main_root" - .
+i=0
+while [ $i -lt ${#Q_KIND[@]} ]; do    # the queue grows as we go
+  capture_repo $i
+  i=$((i + 1))
+done
+check_unchanged
+
+repo_vars 0
+{
+  cat <<EOF
+GIT CLONE BACKUP: $NAME
+
+Created:     $(date '+%Y-%m-%d %H:%M:%S %z') by $PROG $VERSION
+Source:      $(uname -n):$TOP
+Origin:      $(gd remote get-url "$ORIGIN" | redact)
+System:      $(uname -s), $(git --version)
+Options:     ignored files: $([ $IGNORED = 1 ] && echo included || echo left out); reflogs: $([ $REFLOGS = 1 ] && echo included || echo left out)$([ $OFFLINE = 0 ] || echo '; OFFLINE (remotes not contacted)')
+Local files: $(human "$TOTAL_BYTES") before compression
+
+To restore:  ./$NAME.restore.sh [TARGET_DIR]
+             (a copy is inside the archive as restore.sh; run it with
+             --archive $NAME.tar.gz)
+
+This backup holds only what the remotes cannot supply. It cannot be restored
+if history it builds on is removed from them. It may contain credentials, and
+restoring installs hooks and configuration that git will execute, so keep it
+private and only restore backups you trust.
+EOF
+  if [ -s "$WARN_FILE" ]; then printf '\nWARNINGS\n'; sed 's/^/  - /' "$WARN_FILE"; fi
+  if [ -s "$TMP/secrets" ]; then
+    printf '\nLIKELY CREDENTIALS INCLUDED\n'
+    sort -u -o "$TMP/secrets" "$TMP/secrets"
+    head -n 50 "$TMP/secrets" | sed 's/^/  - /'
+  fi
+  i=0
+  while [ $i -lt ${#Q_KIND[@]} ]; do cat "$TMP/r$i/summary"; i=$((i + 1)); done
+} | clean_text >"$STAGE/SUMMARY.txt"
+
+if [ $DRY = 1 ]; then
+  cat "$STAGE/SUMMARY.txt"
+  exit 0
+fi
+
+if [ -s "$TMP/secrets" ] && [ $SECRETS = 0 ]; then
+  say ""
+  say "This backup would contain likely credentials (it is not encrypted):"
+  head -n 20 "$TMP/secrets" | clean_text | sed 's/^/  - /' >&2
+  n=$(count_lines "$TMP/secrets")
+  [ "$n" -le 20 ] || say "  ... and $((n - 20)) more"
+  [ -t 0 ] || die "not running interactively; pass --allow-secrets to include them"
+  printf 'Include them? [y/N] ' >&2
+  read -r answer || answer=n
+  case $answer in y|Y|yes|YES|Yes) ;; *) die "aborted; nothing written" ;; esac
+fi
+
+restore_script() { # SHA256
+  cat <<EOF
+#!/usr/bin/env bash
+# Restore script generated by $PROG $VERSION.
+set -euo pipefail
+NAME=$(printf %q "$NAME")
+ARCHIVE_SHA256=$1
+DEFAULT_TARGET=$(printf %q "$(basename "$TOP")")
+SOURCE_OS=$(uname -s)
+EOF
+  restore_body
+}
+
+restore_body() {
+  cat <<'RESTORE_EOF'
+export LC_ALL=C
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [options] [TARGET_DIR]
+
+Re-clone the repository and restore it from backup $NAME.
+TARGET_DIR defaults to ./$DEFAULT_TARGET and must be empty or not exist.
+Linked worktrees are placed at the same position relative to TARGET_DIR.
+
+  --archive FILE  backup archive (default: $NAME.tar.gz next to this script)
+  --summary       print what the backup contains, and exit
+  -h, --help      show this help
+
+Exit status: 0 identical; 1 failed; 3 restored, but differences were found.
+EOF
+}
+die() { printf 'restore: error: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*" >&2; }
+abs_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
+
+TARGET='' SUMMARY=0
+ARCHIVE=$(cd -- "$(dirname -- "$0")" && pwd -P)/$NAME.tar.gz
+while [ $# -gt 0 ]; do
+  case $1 in
+    --archive) [ $# -ge 2 ] || die "--archive needs a file"; ARCHIVE=$2; shift ;;
+    --archive=*) ARCHIVE=${1#*=} ;;
+    --summary) SUMMARY=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option: $1" ;;
+    *) [ -z "$TARGET" ] || die "too many arguments"; TARGET=$1 ;;
+  esac
+  shift
+done
+[ -f "$ARCHIVE" ] || die "archive not found: $ARCHIVE"
+if [ $SUMMARY = 1 ]; then tar -xzOf "$ARCHIVE" "$NAME/SUMMARY.txt"; exit 0; fi
+
+command -v git >/dev/null || die "git not found"
+git_ver=$(git --version | sed -E 's/[^0-9]*([0-9]+)\.([0-9]+).*/\1 \2/')
+[ "${git_ver% *}" -gt 2 ] || { [ "${git_ver% *}" -eq 2 ] && [ "${git_ver#* }" -ge 29 ]; } ||
+  die "git 2.29 or newer is required"
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+export GIT_DEFAULT_REF_FORMAT=files
+
+if [ -n "$ARCHIVE_SHA256" ]; then
+  if command -v sha256sum >/dev/null; then sum=$(sha256sum <"$ARCHIVE"); else sum=$(shasum -a 256 <"$ARCHIVE"); fi
+  [ "${sum%% *}" = "$ARCHIVE_SHA256" ] || die "checksum mismatch: $ARCHIVE is damaged or not this script's archive"
+fi
+
+empty_or_missing() {
+  if [ -d "$1" ]; then [ -z "$(ls -A "$1")" ]; else [ ! -e "$1" ] && [ ! -L "$1" ]; fi
+}
+# normalize an absolute path without needing it to exist
+normalize() {
+  local rest=$1/ out='' part
+  while [ -n "$rest" ]; do
+    part=${rest%%/*} rest=${rest#*/}
+    case $part in ''|.) ;; ..) out=${out%/*} ;; *) out=$out/$part ;; esac
+  done
+  printf '%s' "${out:-/}"
+}
+relpath() {
+  local from=${1%/} to=$2 up=''
+  while [ -n "$from" ] && [ "$to" != "$from" ] && [ "${to#"$from"/}" = "$to" ]; do
+    from=${from%/*} up=../$up
+  done
+  if [ "$to" = "$from" ]; then to=''; else to=${to#"$from"/}; fi
+  to=$up$to
+  to=${to%/}
+  printf '%s' "${to:-.}"
+}
+
+TARGET=${TARGET:-$DEFAULT_TARGET}
+empty_or_missing "$TARGET" || die "target is not empty: $TARGET"
+
+umask 077
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/git-clone-restore.XXXXXX")
+WORK=$(abs_dir "$WORK")
+STARTED=0
+on_exit() {
+  local rc=$?
+  rm -rf -- "${WORK:?}"
+  if [ $rc != 0 ] && [ $rc != 3 ] && [ $STARTED = 1 ]; then
+    say "restore: INCOMPLETE restore left in $TARGET; remove it before retrying"
+  fi
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+tar -xzf "$ARCHIVE" -C "$WORK" || die "cannot unpack $ARCHIVE"
+B=$WORK/$NAME/repos
+mkdir -p "$WORK/empty"
+umask 022
+
+# Check every destination before touching anything.
+made=0
+[ -d "$TARGET" ] || { mkdir -p -- "$TARGET"; made=1; }
+TARGET=$(abs_dir "$TARGET")
+for p in "$B"/*/wt/*/path; do
+  [ -f "$p" ] && [ -f "${p%/path}/present" ] || continue
+  d=$(normalize "$TARGET/$(cat "$p")")
+  if ! empty_or_missing "$d"; then
+    [ $made = 0 ] || rmdir -- "$TARGET"
+    die "worktree destination is not empty: $d"
+  fi
+  [ "$(cat "${p%/path}/admin")" = . ] || say "Worktree will be restored to $d"
+done
+STARTED=1
+
+# Hooks and fsmonitor commands never run during the restore.
+xgit() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false \
+    -c core.logAllRefUpdates=false -c advice.detachedHead=false "$@"
+}
+gd() { (cd "$BASE" && GIT_DIR=$GD GIT_WORK_TREE=${ROOT:-$WORK/empty} xgit "$@"); }
+untar() { tar -xpf "$1" -C "$2" --no-same-owner; }
+missing_prereqs() {
+  (export GIT_NO_LAZY_FETCH=1; gd cat-file --batch-check='%(objectname) %(objecttype)') <"$R/prereqs" |
+    awk '$2 == "missing" {print $1}'
+}
+fetch_shas() { gd fetch -q --no-tags --no-write-fetch-head --refmap= --no-recurse-submodules "$@" 2>/dev/null; }
+
+repo_paths() {
+  R=$1 ROOT=''
+  [ ! -f "$R/root_rel" ] || ROOT=$(normalize "$TARGET/$(cat "$R/root_rel")")
+  case $(cat "$R/kind") in
+    module) GD=$(cat "$B/$(cat "$R/owner")/gd")/$(cat "$R/gitdir_rel") ;;
+    *) GD=${ROOT:+$ROOT/.git}; GD=${GD:-$TARGET} ;;
+  esac
+  BASE=${ROOT:-$GD}
+}
+
+restore_repo() {
+  local k r f sha ref w admin adm path keys=()
+  repo_paths "$1"
+  printf '%s' "$GD" >"$R/gd"
+  mkdir -p "$BASE" "$GD"
+  # A bare init puts the git directory exactly at $GD; config is replaced below.
+  git init -q --bare --template= --object-format="$(cat "$R/objfmt")" "$GD"
+  # Filesystem traits belong to this machine, not the source.
+  if [ "$(uname -s)" != "$SOURCE_OS" ]; then
+    for k in core.filemode core.ignorecase core.precomposeunicode core.symlinks; do
+      keys+=("$k=$(git config -f "$GD/config" "$k" || true)")
+    done
+  fi
+  cat "$R/config" >"$GD/config"
+  for k in ${keys[@]+"${keys[@]}"}; do
+    if [ -n "${k#*=}" ]; then git config -f "$GD/config" "${k%%=*}" "${k#*=}"
+    else git config -f "$GD/config" --unset-all "${k%%=*}" || true; fi
+  done
+  if [ "$(cat "$R/kind")" = module ] && [ -n "$ROOT" ]; then
+    case $(git config -f "$GD/config" core.worktree || true) in
+      /*) git config -f "$GD/config" core.worktree "$ROOT" ;;
+    esac
+    printf 'gitdir: %s\n' "$(relpath "$ROOT" "$GD")" >"$ROOT/.git"
+  fi
+
+  gd rev-parse --git-dir >/dev/null ||
+    die "this git ($(git --version)) cannot open $BASE; it may need to be as new as the one listed by --summary"
+
+  # 1. Clone: get everything the remotes supply.
+  while IFS= read -r r; do
+    say "Fetching $r for $BASE"
+    gd fetch -q --update-head-ok --no-write-fetch-head --no-recurse-submodules "$r" </dev/null ||
+      say "restore: warning: could not fetch from '$r'"
+  done <"$R/remotes"
+  missing_prereqs >"$WORK/miss"
+  if [ -s "$WORK/miss" ]; then
+    # Not on a configured branch any more: ask for the commits by name.
+    while IFS= read -r r; do
+      fetch_shas --stdin "$r" <"$WORK/miss" ||
+        while IFS= read -r sha; do fetch_shas "$r" "$sha" </dev/null || true; done <"$WORK/miss"
+      missing_prereqs >"$WORK/miss.new"
+      mv "$WORK/miss.new" "$WORK/miss"
+      [ -s "$WORK/miss" ] || break
+    done <"$R/remotes"
+  fi
+  if [ -s "$WORK/miss" ]; then
+    say "restore: these objects are needed but no remote has them any more:"
+    sed 's/^/  /' "$WORK/miss" >&2
+    die "cannot restore $BASE: remote history was removed, or a remote is unreachable"
+  fi
+
+  # 2. Objects and refs that exist only in the backup.
+  if [ -f "$R/objects.pack" ]; then gd index-pack --stdin <"$R/objects.pack" >/dev/null; fi
+  [ ! -f "$R/shallow" ] || cat "$R/shallow" >"$GD/shallow"
+  gd for-each-ref --format='option no-deref%0adelete %(refname)' >"$WORK/del"
+  gd update-ref --stdin <"$WORK/del"
+  awk '{print "option no-deref\nupdate " $2 " " $1}' "$R/refs" >"$WORK/new"
+  gd update-ref --stdin <"$WORK/new"
+  while read -r ref f; do gd symbolic-ref "$ref" "$f"; done <"$R/symrefs"
+
+  # 3. The rest of the git directory, including HEADs, indexes and reflogs.
+  rm -rf -- "${GD:?}/logs"
+  untar "$R/gitdir.tar" "$GD"
+  [ ! -f "$R/lfs.tar" ] || untar "$R/lfs.tar" "$GD"
+
+  # 4. Worktrees.
+  for w in "$R"/wt/*; do
+    [ -f "$w/admin" ] || continue
+    admin=$(cat "$w/admin")
+    path=$(normalize "$TARGET/$(cat "$w/path")")
+    adm=$GD
+    if [ "$admin" != . ]; then
+      adm=$GD/$admin
+      if [ -f "$w/admin_gitdir" ]; then printf '%s\n' "$(cat "$w/admin_gitdir")" >"$adm/gitdir"
+      else printf '%s\n' "$path/.git" >"$adm/gitdir"; fi
+    fi
+    [ -f "$w/present" ] || continue
+    mkdir -p "$path"
+    if [ "$admin" != . ]; then
+      if [ -f "$w/gitfile" ]; then cat "$w/gitfile" >"$path/.git"
+      else printf 'gitdir: %s\n' "$adm" >"$path/.git"; fi
+    fi
+    say "Restoring files in $path"
+    if [ -f "$adm/index" ]; then
+      (cd "$path" && GIT_DIR=$adm GIT_WORK_TREE=$path xgit checkout-index -a -f -q) ||
+        die "could not check out files in $path (is a filter such as git-lfs missing?)"
+    fi
+    (
+      cd "$path"
+      while IFS= read -r -d '' f; do
+        if [ ! -d "$f" ] || [ -L "$f" ]; then rm -f -- "./${f:?}"; fi
+        while [ "$f" != "${f%/*}" ]; do
+          f=${f%/*}
+          rmdir -- "./$f" 2>/dev/null || break
+        done
+      done <"$w/remove.z"
+    )
+    [ ! -f "$w/files.tar" ] || untar "$w/files.tar" "$path"
+  done
+
+  # 5. Nothing may be missing.
+  k=--objects
+  [ ! -f "$R/partial" ] || k=--missing=allow-any
+  gd rev-list --objects "$k" --all --reflog --indexed-objects --quiet || die "objects are missing in $BASE"
+}
+
+i=0
+while [ -d "$B/$i" ]; do restore_repo "$B/$i"; i=$((i + 1)); done
+
+# Compare with what was recorded.
+DIFFS=0
+differs() { DIFFS=1; say "restore: DIFFERENCE: $1"; head -n 20 "$WORK/diff" >&2; }
+i=0
+while [ -d "$B/$i" ]; do
+  repo_paths "$B/$i"
+  gd for-each-ref --format='%(objectname) %(refname) %(symref)' |
+    awk 'NF == 2 && $2 !~ /^refs\/(bisect|worktree|rewritten)\// {print}' >"$WORK/refs"
+  diff "$R/refs" "$WORK/refs" >"$WORK/diff" || differs "refs in $BASE"
+  for w in "$R"/wt/*; do
+    [ -f "$w/present" ] || continue
+    path=$(normalize "$TARGET/$(cat "$w/path")")
+    adm=$GD/$(cat "$w/admin")
+    adm=${adm%/.}
+    rm -f -- "${WORK:?}/index"
+    [ ! -f "$adm/index" ] || cp -p "$adm/index" "$WORK/index"
+    (cd "$path" && GIT_DIR=$adm GIT_WORK_TREE=$path GIT_INDEX_FILE=$WORK/index GIT_OPTIONAL_LOCKS=0 \
+      xgit -c core.splitIndex=false -c sparse.expectFilesOutsideOfPatterns=true -c status.showStash=false \
+      -c status.branch=false status --porcelain=v2 --untracked-files=all 2>/dev/null) >"$WORK/status" || true
+    diff "$w/status" "$WORK/status" >"$WORK/diff" ||
+      differs "git status in $path (different global git settings can cause this)"
+  done
+  i=$((i + 1))
+done
+if [ $DIFFS = 1 ]; then say "Restored to $TARGET, with the differences above."; exit 3; fi
+say "Restored to $TARGET; refs and status of every worktree match the backup."
+RESTORE_EOF
+}
+
+say "Writing archive..."
+restore_script '' >"$STAGE/restore.sh"
+chmod 700 "$STAGE/restore.sh"
+# The summary comes first so it can be listed without reading everything.
+(cd "$WORK" && tar -czf "$OUT/$NAME.tar.gz" "$NAME/SUMMARY.txt" "$NAME/restore.sh" "$NAME/repos") ||
+  die "could not write the archive"
+restore_script "$(sha256 "$OUT/$NAME.tar.gz")" >"$OUT/$NAME.restore.sh"
+chmod 700 "$OUT/$NAME.restore.sh"
+chmod 600 "$OUT/$NAME.tar.gz"
+
+if [ $VERIFY = 1 ]; then
+  say "Verifying by restoring to a temporary directory..."
+  # Deep enough that worktrees at ../.. paths stay inside the sandbox.
+  deep=$WORK/verify
+  IFS=/ read -r -a parts <<<"$TOP"
+  for _ in "${parts[@]}"; do deep=$deep/d; done
+  mkdir -p "$deep"
+  TMPDIR=$WORK "$OUT/$NAME.restore.sh" "$deep/$(basename "$TOP")" </dev/null || die "verification failed; backup removed"
+fi
+DONE=1
+say ""
+say "Archive:  $OUT/$NAME.tar.gz ($(human "$(wc -c <"$OUT/$NAME.tar.gz")"))"
+say "Restore:  $OUT/$NAME.restore.sh"
+say "Contents: $OUT/$NAME.restore.sh --summary"
+if [ $INCOMPLETE = 1 ]; then say "INCOMPLETE: see the NOT BACKED UP warnings above."; exit 2; fi

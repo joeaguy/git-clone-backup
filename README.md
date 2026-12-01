@@ -1,0 +1,62 @@
+# git-clone-backup
+
+Backs up everything in a git clone that its remotes cannot give back, and
+generates a script that re-clones the repository and restores it.
+
+```sh
+git-clone-backup ~/proj/thing             # writes thing-DATE.tar.gz and thing-DATE.restore.sh
+git-clone-backup --verify ~/proj/thing    # ...and test-restore it
+git-clone-backup -n ~/proj/thing          # just show what would be saved
+
+./thing-DATE.restore.sh --summary         # what is in this backup?
+./thing-DATE.restore.sh ~/proj/thing      # restore it
+```
+
+Keep the two files together. (The archive also holds a copy of the script and
+`SUMMARY.txt`.) Run `git-clone-backup --help` for all options.
+
+Requirements: Linux or macOS, Bash 3.2+, git 2.29+, tar. The source repository
+is never modified.
+
+## What is saved
+
+- Commits, branches, tags, notes and other refs no remote has
+- Stashes, reflogs, and commits only they reach
+- Staged, unstaged, deleted and untracked files, empty directories, and ignored
+  files (skip those with `--no-ignored`)
+- Linked worktrees, restored at the same path *relative to* the main clone
+- Merges, rebases, cherry-picks, reverts and bisects in progress
+- Configuration, remotes, hooks, `info/*`, sparse checkout, rerere, and whatever
+  else is in the git directory
+- Submodules (even if not checked out) and nested clones, by the same rules
+- Git LFS content for unpushed files
+- Shallow, partial, single-branch and bare clones
+
+Anything fetchable from *any* configured remote is left out. If a remote other
+than origin cannot be contacted, what only it has is included, with a warning.
+
+## Limits
+
+- **The remotes must keep the history the backup builds on.** If it is deleted
+  or rewritten away, the restore stops and lists what is missing.
+- **Archives may contain credentials and are not encrypted.** Files are created
+  readable only by you, and likely credentials (a guess from file and config
+  names) need confirmation or `--allow-secrets`.
+- **Only restore backups you trust.** Hooks do not run during a restore, but
+  restored hooks, filters and configuration can run from then on.
+- Things outside the clone are not saved: global git config, credentials, SSH
+  keys, hooks or excludes stored elsewhere. Known references get a warning.
+- Not reproduced: unreachable objects, pack layout, ownership, extended
+  attributes, and for unmodified files, timestamps and modes beyond executable.
+- Filter drivers (such as LFS) are trusted to regenerate unmodified files.
+- Restoring a shallow clone downloads full history before re-applying the cut.
+- Absolute paths inside configuration or ignored files (such as virtualenvs) are
+  not rewritten.
+- Restoring needs a git that understands the repository's extensions.
+- Unsupported, with an error: the reftable ref format and `core.worktree`.
+  Unsupported, with a warning: a custom `lfs.storage`.
+
+## Tests
+
+`tests/run.sh` round-trips clones in many states and compares the results.
+`BASH_UNDER_TEST=/path/to/bash` selects another Bash.
