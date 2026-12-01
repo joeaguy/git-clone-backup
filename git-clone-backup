@@ -27,6 +27,8 @@ Options:
                         contains the clone when run from inside it)
       --no-ignored      leave out files ignored by .gitignore
       --no-reflogs      leave out reflogs (stashes are always kept)
+      --no-patches      do not store patches; they let changes be recovered if
+                        history they build on disappears from the remotes
       --origin NAME     remote to treat as the origin (default: origin)
       --offline         do not contact remotes; trust local remote-tracking refs
       --git-data-only   for a bare repository with an index, which suggests it is
@@ -73,7 +75,7 @@ inside() { [ "$1" = "$2" ] || [ "${1#"${2%/}"/}" != "$1" ]; }   # inside PATH DI
 
 # ---------------------------------------------------------------- options
 
-OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 OFFLINE=0 GIT_DATA_ONLY=0 SECRETS=0 VERIFY=0 DRY=0
+OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 PATCHES=1 OFFLINE=0 GIT_DATA_ONLY=0 SECRETS=0 VERIFY=0 DRY=0
 set_repo() { [ -z "$REPO" ] || die "too many arguments"; REPO=$1; }
 while [ $# -gt 0 ]; do
   case $1 in
@@ -83,6 +85,7 @@ while [ $# -gt 0 ]; do
     --origin=*) ORIGIN=${1#*=} ;;
     --no-ignored) IGNORED=0 ;;
     --no-reflogs) REFLOGS=0 ;;
+    --no-patches) PATCHES=0 ;;
     --offline) OFFLINE=1 ;;
     --git-data-only) GIT_DATA_ONLY=1 ;;
     --allow-secrets) SECRETS=1 ;;
@@ -484,6 +487,7 @@ capture_worktree() {
   fi
   cp "$tmp/remove.z" "$dir/remove.z"
   wt_status >"$dir/status"
+  [ $PATCHES = 0 ] || worktree_patches "$n"
   if [ $DRY = 0 ] && [ -s "$tmp/include.z" ]; then
     (cd "$W_ROOT" && tar --null --no-recursion -cf "$dir/files.tar" -T "$tmp/include.z") ||
       die "could not archive files in $W_ROOT"
@@ -522,6 +526,107 @@ capture_worktree() {
   show_list "Ignored files, by top-level path" "$tmp/ign.txt" 50
   if [ $IGNORED = 0 ] && [ -s "$tmp/ignored.z" ]; then
     printf '    Ignored files left out: %s\n' "$(count_nul "$tmp/ignored.z")"
+  fi
+}
+
+# ---------------------------------------------------------------- patches
+
+# Plumbing only, with every option pinned, so user settings cannot change the
+# format. --binary makes binary changes applicable too.
+DIFF_OPTS=(-p --binary --full-index --no-color --no-ext-diff --no-textconv
+  --src-prefix=a/ --dst-prefix=b/ --ignore-submodules=dirty)
+
+patch_failed() { warn "${R_LABEL}: could not write the patch for $1 (the exact backup is unaffected)"; }
+
+# Keep FILE only if it has content; succeed if it does.
+keep_patch() { [ -s "$1" ] || { rm -f -- "${1:?}"; return 1; }; }
+
+# Unpushed commits of every ref and detached HEAD, and all stashes.
+ref_patches() {
+  local t=$1 dir=$R_DIR/patches sha name n=0 f base merges count i k title empty
+  mkdir -p "$dir"
+  : >"$dir/INDEX.txt"
+  empty=$(gd hash-object -t tree /dev/null)
+  gd for-each-ref --format='%(objectname) %(*objectname) %(refname)' |
+    awk '$NF != "refs/stash" {print (NF == 3 ? $2 : $1), $NF}' >"$t/ptips"
+  i=0
+  while [ $i -lt ${#WT_ADMIN[@]} ]; do
+    if ! ga "${WT_ADMIN[$i]}" symbolic-ref -q HEAD >/dev/null; then
+      printf '%s detached-HEAD-of-%s\n' "$(ga "${WT_ADMIN[$i]}" rev-parse HEAD)" "${WT_ROOT[$i]##*/}" >>"$t/ptips"
+    fi
+    i=$((i + 1))
+  done
+  : >"$t/pdone"
+  while read -r sha name; do
+    grep -qx "$sha" "$t/pack.list" || continue
+    [ "$(gd cat-file -t "$sha")" = commit ] || continue
+    if k=$(grep "^$sha " "$t/pdone"); then
+      printf '%s: same as %s\n\n' "$name" "${k#* }" >>"$dir/INDEX.txt"
+      continue
+    fi
+    n=$((n + 1))
+    f=$(printf '%03d-%s' $n "$(printf '%s' "${name#refs/}" | tr -c 'A-Za-z0-9._-' '-' | cut -c1-80)")
+    printf '%s %s\n' "$sha" "$f" >>"$t/pdone"
+    # The newest fetchable commit this builds on.
+    base=$({ walk --boundary "$sha" --stdin <"$t/neg" | sed -n 's/^-//p'; } | head -n 50)
+    # shellcheck disable=SC2086
+    if [ -n "$base" ]; then base=$(gd merge-base --independent $base | head -n 1); fi
+    walk --reverse --topo-order --no-merges "$sha" --stdin <"$t/neg" >"$t/series"
+    merges=$(walk --count --merges "$sha" --stdin <"$t/neg")
+    count=$(count_lines "$t/series")
+    gd diff-tree -r "${DIFF_OPTS[@]}" "${base:-$empty}" "$sha" >"$dir/$f.diff" || patch_failed "$name"
+    gd diff-tree -r --stdin --root --patch-with-stat "${DIFF_OPTS[@]}" --pretty=email <"$t/series" >"$dir/$f.mbox" ||
+      patch_failed "$name"
+    {
+      printf '%s\n' "$name"
+      if [ -n "$base" ]; then
+        printf '  Builds on:  %s\n' "$(walk --max-count=1 --date=short --format='%H %ad %s' "$base" | sed 1d)"
+      else
+        printf '  Builds on:  nothing (unrelated history)\n'
+      fi
+      if keep_patch "$dir/$f.mbox"; then printf '  Commits:    %s.mbox (%s)\n' "$f" "$count"; fi
+      if keep_patch "$dir/$f.diff"; then printf '  All in one: %s.diff\n' "$f"; fi
+      [ "$merges" = 0 ] || printf '  Note:       %s merge commit(s) cannot be in the .mbox; prefer the .diff\n' "$merges"
+      printf '\n'
+    } >>"$dir/INDEX.txt"
+  done <"$t/ptips"
+
+  i=0
+  if gd rev-parse -q --verify refs/stash >/dev/null; then
+    gd log -g --format='%H %gs' refs/stash -- >"$t/pstash"
+    while read -r sha title; do
+      f=stash-$i
+      gd diff-tree -r "${DIFF_OPTS[@]}" "$sha^1" "$sha" >"$dir/$f.diff" || patch_failed "$f"
+      gd diff-tree -r "${DIFF_OPTS[@]}" "$sha^1" "$sha^2" >"$dir/$f.staged.diff" || patch_failed "$f"
+      if gd rev-parse -q --verify "$sha^3" >/dev/null; then
+        gd diff-tree -r "${DIFF_OPTS[@]}" "$empty" "$sha^3" >"$dir/$f.untracked.diff" || patch_failed "$f"
+      fi
+      {
+        printf 'stash@{%s}: %s\n' $i "$title"
+        for k in diff:Changes: staged.diff:Staged: untracked.diff:Untracked:; do
+          [ -f "$dir/$f.${k%%:*}" ] || continue
+          if keep_patch "$dir/$f.${k%%:*}"; then printf '  %-11s %s\n' "${k#*:}" "$f.${k%%:*}"; fi
+        done
+        printf '\n'
+      } >>"$dir/INDEX.txt"
+      i=$((i + 1))
+    done <"$t/pstash"
+  fi
+}
+
+# Uncommitted changes to tracked files. (Untracked files are kept whole.)
+worktree_patches() { # NUMBER
+  local dir=$R_DIR/patches f=worktree-$1 head k
+  if head=$(gw rev-parse -q --verify HEAD); then :; else head=$(gd hash-object -t tree /dev/null); fi
+  gw diff-index --cached "${DIFF_OPTS[@]}" "$head" -- >"$dir/$f.staged.diff" || patch_failed "$f"
+  gw diff-files "${DIFF_OPTS[@]}" >"$dir/$f.unstaged.diff" || patch_failed "$f"
+  gw diff-index "${DIFF_OPTS[@]}" "$head" -- >"$dir/$f.diff" || patch_failed "$f"
+  k=''
+  for f in "$f.staged.diff:Staged:" "$f.unstaged.diff:Unstaged:" "$f.diff:All in one:"; do
+    if keep_patch "$dir/${f%%:*}"; then k="$k$(printf '  %-11s %s' "${f#*:}" "${f%%:*}")"$'\n'; fi
+  done
+  if [ -n "$k" ]; then
+    printf 'Uncommitted changes in worktree %s\n%s\n' "$(cat "$R_DIR/wt/$1/path")" "$k" >>"$dir/INDEX.txt"
   fi
 }
 
@@ -906,7 +1011,7 @@ check_config() { # secrets in config, and paths that leave the repository
 }
 
 capture_repo() {
-  local i=$1 t w f
+  local i=$1 t w f n
   repo_vars "$i"
   t=$TMP/r$i
   say "Reading ${R_LABEL}..."
@@ -935,11 +1040,23 @@ capture_repo() {
   capture_gitdir "$t"
   check_config
   summarize_repo "$t" >"$t/summary"
+  [ $PATCHES = 0 ] || ref_patches "$t"
   w=0
   while [ $w -lt ${#WT_ADMIN[@]} ]; do
     capture_worktree $w "${WT_REL[$w]}" "${WT_ADMIN[$w]}" "${WT_ROOT[$w]}" >>"$t/summary"
     w=$((w + 1))
   done
+  if [ $PATCHES = 1 ]; then
+    if [ -s "$R_DIR/patches/INDEX.txt" ]; then
+      n=$(find "$R_DIR/patches" -type f ! -name INDEX.txt | wc -l | tr -d ' ')
+      printf '  Fallback patches: %s files, %s\n' "$n" \
+        "$(human "$(find "$R_DIR/patches" -type f -exec cat {} + | wc -c)")" >>"$t/summary"
+      clean_text <"$R_DIR/patches/INDEX.txt" >"$t/index" && cat "$t/index" >"$R_DIR/patches/INDEX.txt"
+    else
+      rm -rf -- "${R_DIR:?}/patches"
+    fi
+  fi
+  printf '%s' "$R_LABEL" >"$R_DIR/label"
 }
 
 # Nothing may have changed while we were reading.
@@ -1003,7 +1120,11 @@ To restore:  ./$NAME.restore.sh [TARGET_DIR]
              --archive $NAME.tar.gz)
 
 This backup holds only what the remotes cannot supply. It cannot be restored
-if history it builds on is removed from them. It may contain credentials, and
+exactly if history it builds on is removed from them; then the restore script
+produces patches with the equivalent changes$([ $PATCHES = 1 ] || echo ' (NOT STORED: --no-patches)'). To get them at any time:
+             ./$NAME.restore.sh --patches DIR
+
+It may contain credentials, and
 restoring installs hooks and configuration that git will execute, so keep it
 private and only restore backups you trust.
 EOF
@@ -1062,22 +1183,31 @@ TARGET_DIR defaults to ./$DEFAULT_TARGET and must be empty or not exist.
 Linked worktrees are placed at the same position relative to TARGET_DIR.
 
   --archive FILE  backup archive (default: $NAME.tar.gz next to this script)
+  --patches DIR   write the changes to DIR as patches and files, and exit
+                  (no cloning; nothing is contacted)
   --summary       print what the backup contains, and exit
   -h, --help      show this help
 
-Exit status: 0 identical; 1 failed; 3 restored, but differences were found.
+If a remote no longer has history the backup builds on, that repository is
+left as its remotes have it now and its changes are written to
+TARGET_DIR.patches for you to apply.
+
+Exit status: 0 identical; 1 failed; 3 restored, but differences were found;
+4 not all could be restored exactly, patches were written.
 EOF
 }
 die() { printf 'restore: error: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*" >&2; }
 abs_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
 
-TARGET='' SUMMARY=0
+TARGET='' SUMMARY=0 PATCHES=''
 ARCHIVE=$(cd -- "$(dirname -- "$0")" && pwd -P)/$NAME.tar.gz
 while [ $# -gt 0 ]; do
   case $1 in
     --archive) [ $# -ge 2 ] || die "--archive needs a file"; ARCHIVE=$2; shift ;;
     --archive=*) ARCHIVE=${1#*=} ;;
+    --patches) [ $# -ge 2 ] || die "--patches needs a directory"; PATCHES=$2; shift ;;
+    --patches=*) PATCHES=${1#*=} ;;
     --summary) SUMMARY=1 ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option: $1" ;;
@@ -1124,7 +1254,11 @@ relpath() {
 }
 
 TARGET=${TARGET:-$DEFAULT_TARGET}
-empty_or_missing "$TARGET" || die "target is not empty: $TARGET"
+if [ -n "$PATCHES" ]; then
+  empty_or_missing "$PATCHES" || die "directory is not empty: $PATCHES"
+else
+  empty_or_missing "$TARGET" || die "target is not empty: $TARGET"
+fi
 
 umask 077
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/git-clone-restore.XXXXXX")
@@ -1133,8 +1267,9 @@ STARTED=0
 on_exit() {
   local rc=$?
   rm -rf -- "${WORK:?}"
-  if [ $rc != 0 ] && [ $rc != 3 ] && [ $STARTED = 1 ]; then
+  if [ $rc != 0 ] && [ $rc != 3 ] && [ $rc != 4 ] && [ $STARTED = 1 ]; then
     say "restore: INCOMPLETE restore left in $TARGET; remove it before retrying"
+    say "restore: to get the changes as patches instead: $0 --patches DIR"
   fi
 }
 trap on_exit EXIT
@@ -1143,6 +1278,72 @@ trap 'exit 143' TERM HUP
 tar -xzf "$ARCHIVE" -C "$WORK" || die "cannot unpack $ARCHIVE"
 B=$WORK/$NAME/repos
 mkdir -p "$WORK/empty"
+
+untar() { tar -xpf "$1" -C "$2" --no-same-owner; }
+
+# write_patches REPO DEST - everything in the backup that needs no remote
+write_patches() {
+  local r=$1 d=$2/${1##*/} w
+  (
+    umask 077
+    mkdir -p "$d/git-data"
+    [ ! -d "$r/patches" ] || cp -R "$r/patches" "$d/patches"
+    for w in "$r"/wt/*; do
+      [ -f "$w/files.tar" ] || continue
+      mkdir -p "$d/files/worktree-${w##*/}"
+      untar "$w/files.tar" "$d/files/worktree-${w##*/}"
+    done
+    cp "$r/config" "$d/git-data/config"
+    untar "$r/gitdir.tar" "$d/git-data"
+    [ ! -f "$r/lfs.tar" ] || untar "$r/lfs.tar" "$d/git-data"
+    cp "$r/refs" "$d/git-data/refs.txt"
+    if [ -f "$r/objects.pack" ]; then
+      GIT_DEFAULT_REF_FORMAT=files git init -q --bare --template= --object-format="$(cat "$r/objfmt")" "$d/objects.git"
+      git --git-dir="$d/objects.git" index-pack --stdin <"$r/objects.pack" >/dev/null
+    fi
+    [ -f "$2/README.txt" ] || patches_readme >"$2/README.txt"
+    printf '\n%s: %s\n' "$(basename "$r")" "$(cat "$r/label")" >>"$2/README.txt"
+    if [ -f "$d/patches/INDEX.txt" ]; then sed 's/^/    /' "$d/patches/INDEX.txt" >>"$2/README.txt"
+    else printf '    No patches stored.\n' >>"$2/README.txt"; fi
+  )
+}
+
+patches_readme() {
+  cat <<EOF
+Changes from backup $NAME
+
+Each numbered directory is one repository, listed below. It holds:
+
+  patches/    changes to apply to a current clone
+  files/      modified, untracked and ignored files, whole, per worktree
+  git-data/   config, hooks, reflogs, index and other git metadata
+              (refs.txt: what each branch and tag pointed to)
+  objects.git every object only the backup has, e.g. for
+              git --git-dir=objects.git cat-file -p COMMIT
+
+Commits, keeping author and message:
+  git am --keep-cr -3 NNN-NAME.mbox
+
+The same as one change, also when there were merges:
+  git apply -3 NNN-NAME.diff          (or --reject to apply what fits)
+
+Uncommitted changes, after applying that worktree's commits:
+  git apply --index worktree-N.staged.diff && git apply worktree-N.unstaged.diff
+  or, after a conflict: git apply -3 worktree-N.diff
+
+A stash, on the commit it was made from or similar:
+  git apply stash-N.diff; git apply stash-N.untracked.diff
+EOF
+}
+
+if [ -n "$PATCHES" ]; then
+  mkdir -p -- "$PATCHES"
+  PATCHES=$(abs_dir "$PATCHES")
+  i=0
+  while [ -d "$B/$i" ]; do write_patches "$B/$i" "$PATCHES"; i=$((i + 1)); done
+  say "Wrote the changes to $PATCHES; start with README.txt."
+  exit 0
+fi
 umask 022
 
 # Check every destination before touching anything.
@@ -1166,7 +1367,6 @@ xgit() {
     -c core.logAllRefUpdates=false -c advice.detachedHead=false "$@"
 }
 gd() { (cd "$BASE" && GIT_DIR=$GD GIT_WORK_TREE=${ROOT:-$WORK/empty} xgit "$@"); }
-untar() { tar -xpf "$1" -C "$2" --no-same-owner; }
 missing_prereqs() {
   (export GIT_NO_LAZY_FETCH=1; gd cat-file --batch-check='%(objectname) %(objecttype)') <"$R/prereqs" |
     awk '$2 == "missing" {print $1}'
@@ -1182,6 +1382,35 @@ repo_paths() {
   esac
   BASE=${ROOT:-$GD}
 }
+
+# The remotes cannot supply what the backup builds on: leave a plain clone of
+# what they have now, and the changes as patches.
+FALLBACK=''
+fall_back() {
+  local r line sha head
+  if [ -z "$FALLBACK" ]; then
+    FALLBACK=$TARGET.patches
+    r=2
+    while ! empty_or_missing "$FALLBACK"; do FALLBACK=$TARGET.patches-$r; r=$((r + 1)); done
+    mkdir -p -- "$FALLBACK"
+  fi
+  write_patches "$R" "$FALLBACK"
+  : >"$R/failed"
+  FAILED=$FAILED"  $BASE"$'\n'
+  while IFS= read -r r; do
+    gd ls-remote --symref "$r" HEAD >"$WORK/head" 2>/dev/null </dev/null || continue
+    head='' sha=''
+    while IFS=$'\t' read -r line _; do
+      case $line in "ref: "*) head=${line#ref: } ;; *) sha=$line ;; esac
+    done <"$WORK/head"
+    if [ -z "$head" ] || [ -z "$sha" ] || ! gd cat-file -e "$sha" 2>/dev/null; then continue; fi
+    gd symbolic-ref HEAD "$head"
+    gd update-ref "$head" "$sha"
+    [ -z "$ROOT" ] || gd reset -q --hard
+    break
+  done <"$R/remotes"
+}
+FAILED='' UNREACHABLE=0
 
 restore_repo() {
   local k r f sha ref w admin adm path keys=()
@@ -1216,8 +1445,10 @@ restore_repo() {
   # 1. Clone: get everything the remotes supply.
   while IFS= read -r r; do
     say "Fetching $r for $BASE"
-    gd fetch -q --update-head-ok --no-write-fetch-head --no-recurse-submodules "$r" </dev/null ||
+    if ! gd fetch -q --update-head-ok --no-write-fetch-head --no-recurse-submodules "$r" </dev/null; then
       say "restore: warning: could not fetch from '$r'"
+      UNREACHABLE=1
+    fi
   done <"$R/remotes"
   missing_prereqs >"$WORK/miss"
   if [ -s "$WORK/miss" ]; then
@@ -1233,7 +1464,9 @@ restore_repo() {
   if [ -s "$WORK/miss" ]; then
     say "restore: these objects are needed but no remote has them any more:"
     sed 's/^/  /' "$WORK/miss" >&2
-    die "cannot restore $BASE: remote history was removed, or a remote is unreachable"
+    say "restore: remote history was removed, or a remote is unreachable"
+    fall_back
+    return 0
   fi
 
   # 2. Objects and refs that exist only in the backup.
@@ -1305,6 +1538,7 @@ differs() { DIFFS=1; say "restore: DIFFERENCE: $1"; head -n 20 "$WORK/diff" >&2;
 i=0
 while [ -d "$B/$i" ]; do
   repo_paths "$B/$i"
+  if [ -f "$R/failed" ]; then i=$((i + 1)); continue; fi
   gd for-each-ref --format='%(objectname) %(refname) %(symref)' |
     awk 'NF == 2 && $2 !~ /^refs\/(bisect|worktree|rewritten)\// {print}' >"$WORK/refs"
   diff "$R/refs" "$WORK/refs" >"$WORK/diff" || differs "refs in $BASE"
@@ -1323,6 +1557,17 @@ while [ -d "$B/$i" ]; do
   done
   i=$((i + 1))
 done
+if [ -n "$FAILED" ]; then
+  say ""
+  say "These could NOT be restored exactly and are now as their remotes have them:"
+  printf '%s' "$FAILED" >&2
+  say "Their changes are in $FALLBACK as patches and files; start with README.txt there."
+  if [ $UNREACHABLE = 1 ]; then
+    say "A remote could not be contacted. If that is temporary (network, login), remove"
+    say "$TARGET and any worktrees listed above, and run this again for an exact restore."
+  fi
+  exit 4
+fi
 if [ $DIFFS = 1 ]; then say "Restored to $TARGET, with the differences above."; exit 3; fi
 say "Restored to $TARGET; refs and status of every worktree match the backup."
 RESTORE_EOF

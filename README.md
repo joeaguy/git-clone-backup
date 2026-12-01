@@ -10,6 +10,7 @@ git-clone-backup -n ~/proj/thing          # just show what would be saved
 
 ./thing-DATE.restore.sh --summary         # what is in this backup?
 ./thing-DATE.restore.sh ~/proj/thing      # restore it
+./thing-DATE.restore.sh --patches DIR     # just give me the changes as patches
 ```
 
 Keep the two files together. (The archive also holds a copy of the script and
@@ -35,10 +36,29 @@ is never modified.
 Anything fetchable from *any* configured remote is left out. If a remote other
 than origin cannot be contacted, what only it has is included, with a warning.
 
+## Patches
+
+Unpushed commits, stashes and uncommitted changes are also stored as patches. If
+the remotes no longer have the history the backup builds on, that repository (or
+submodule) is left as a plain clone of what its remotes have now, the restore
+exits with status 4, and its changes are written to `TARGET_DIR.patches`:
+
+- `.mbox` files for `git am`, keeping authors and messages
+- `.diff` files for `git apply`, including one combined diff per branch
+- modified, untracked and ignored files, whole
+- config, hooks and other git metadata, and every object only the backup has
+
+`README.txt` there lists them with the commands to use. Applying is left to you,
+since patches can conflict with newer history. Commits reachable only from
+reflogs get no patches. Merge commits are only in the combined diffs.
+
+Patches inevitably contain the few fetchable lines around a change, and binary
+patches may contain the old version of a file. `--no-patches` leaves them out.
+
 ## Limits
 
-- **The remotes must keep the history the backup builds on.** If it is deleted
-  or rewritten away, the restore stops and lists what is missing.
+- **An exact restore needs the remotes to keep the history the backup builds
+  on.** If it is deleted or rewritten away, see Patches above.
 - **Archives may contain credentials and are not encrypted.** Files are created
   readable only by you, and likely credentials (a guess from file and config
   names) need confirmation or `--allow-secrets`.

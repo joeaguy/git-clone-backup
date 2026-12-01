@@ -94,6 +94,7 @@ pack_objects() { git index-pack --stdin <"$X/repos/0/objects.pack" >/dev/null; }
 t_clean() {
   new_clone "$1"; backup; restore; same clone
   [ ! -e "$X/repos/0/objects.pack" ] || fail "clean clone produced a pack"
+  [ ! -e "$X/repos/0/patches" ] || fail "clean clone produced patches"
   [ ! -e "$X/repos/0/wt/0/files.tar" ] || fail "clean clone produced files"
 }
 
@@ -370,6 +371,121 @@ t_reftable_mixed() {     # each repository keeps its own format
   roundtrip; same clone/nest
   ok test "$(git -C "$D/dst/deep/clone/nest" config extensions.refstorage)" = reftable
   ok test -z "$(git -C "$D/dst/deep/clone" config extensions.refstorage)"
+}
+
+# Same content upstream, but every commit id the backup builds on is gone.
+rewrite_origin() {
+  (cd "$1"; git checkout -q --orphan fresh; git commit -qm rewritten
+   for b in $(git for-each-ref --format='%(refname)' refs/heads refs/tags); do
+     [ "$b" = refs/heads/fresh ] || git update-ref -d "$b"; done
+   git branch -m fresh main; git reflog expire --expire=now --all; git gc -q --prune=now)
+}
+restore_patches() { # expects the fallback; sets P
+  local rc=0
+  "$SH" "$SCRIPT" "$D/dst/deep/clone" >"$D/rlog" 2>&1 || rc=$?
+  [ $rc = 4 ] || { cat "$D/rlog"; fail "exit $rc, expected 4"; }
+  P=$D/dst/deep/clone.patches
+  ok test -f "$P/README.txt"
+}
+
+t_patches() {
+  # settings that must not affect the stored patches
+  git config --global diff.noprefix true; git config --global diff.external false
+  git config --global color.ui always; git config --global format.attach true
+  new_clone "$1"
+  printf '\000\001bin' >bin; git add bin; git commit -qm 'base binary'; git push -q origin HEAD:refs/heads/bb
+  (cd "$D/origin"; git merge -q bb); git pull -q
+  git checkout -q -b topic
+  printf '\000\002BIN' >bin; printf '\000new' >bin2; printf 'x\r\ny\r\n' >crlf; git add .
+  git commit -qm "$(printf 'subject with \303\251\n\nbody\n\nFrom here on, more body')" --author 'A B <a@b.c>'
+  git mv c moved; chmod +x a; ln -s a link; git add -A; git commit -qm two
+  git rm -q dir/b; commit "sp ace" three
+  git tag -a -m t same; git branch alias
+  echo st >a; echo idx >"sp ace"; git add "sp ace"; echo u >unt; git stash -q -u -m mystash
+  echo staged >a; git add a; echo unstaged >>a; printf '\000\003' >bin; echo whole >untracked
+  backup; summary_has 'Fallback patches'
+  rewrite_origin "$D/origin"; restore_patches
+  cd "$D/dst/deep/clone"
+  ok test "$(git log --format=%s)" = rewritten                # a plain, current clone
+  ok test -z "$(git status --porcelain)"
+  pd=$P/0/patches
+  grep -q 'stash@{0}: On topic: mystash' "$P/README.txt" || { cat "$P/README.txt"; fail "stash not listed"; }
+  ok grep -q 'refs/heads/topic: same as\|refs/tags/same: same as' "$P/README.txt"
+  unset_globals
+  mbox=$(ls "$pd"/*.mbox); [ "$(echo "$mbox" | wc -l)" -eq 1 ] || fail "duplicate series"
+  git checkout -q -b am; git am -q --keep-cr -3 "$mbox" || fail "git am"
+  ok test "$(git rev-parse 'am^{tree}')" = "$(git -C "$D/src/clone" rev-parse 'topic^{tree}')"
+  fmt='%an %ae %at %s%n%b'
+  ok test "$(git log --format="$fmt" main..am)" = "$(git -C "$D/src/clone" log -3 --format="$fmt" topic)"
+  git checkout -q -b squash main; git apply --index "${mbox%.mbox}.diff"; ok test "$(git write-tree)" = "$(git rev-parse 'am^{tree}')"
+  git checkout -q -f am
+  git apply --index "$pd/worktree-0.staged.diff"; git apply "$pd/worktree-0.unstaged.diff"
+  for f in a bin; do ok cmp $f "$D/src/clone/$f"; done
+  ok test "$(git diff --cached | sum)" = "$(git -C "$D/src/clone" diff --cached | sum)"
+  git reset -q --hard; git apply "$pd/worktree-0.diff"; ok cmp a "$D/src/clone/a"
+  git reset -q --hard; git apply "$pd/stash-0.diff" "$pd/stash-0.untracked.diff"
+  ok test "$(cat a "sp ace" unt)" = "$(printf 'st\nidx\nu')"
+  ok test "$(cat "$P/0/files/worktree-0/untracked")" = whole
+  ok git --git-dir="$P/0/objects.git" cat-file -e "$(git -C "$D/src/clone" rev-parse topic)"
+  case $(ls -ld "$P/0") in drwx------*) ;; *) fail "patches readable by others" ;; esac
+}
+unset_globals() {
+  git config --global --unset diff.noprefix; git config --global --unset diff.external
+  git config --global --unset color.ui; git config --global --unset format.attach
+}
+
+t_patches_option() {
+  new_clone "$1"; git checkout -q -b x; commit a xx; git checkout -q main; commit a mm
+  git merge -q x >/dev/null 2>&1 || true                      # conflict, plus two branches
+  backup; rm -rf "$D/origin"
+  restore_patches; ok grep -q 'run this again' "$D/rlog"; ok test -f "$P/0/patches/worktree-0.diff"
+  "$SH" "$SCRIPT" --patches "$D/pp" >"$D/rlog" 2>&1 || { cat "$D/rlog"; fail "--patches"; }
+  ok test "$(ls "$D"/pp/0/patches/*.mbox | wc -l | tr -d ' ')" = 2
+  git checkout -q -f main; git merge --abort 2>/dev/null || true; git reset -q --hard
+  git apply "$D/pp/0/patches/worktree-0.diff"; ok cmp a "$D/pp/0/files/worktree-0/a"
+  if "$SH" "$SCRIPT" --patches "$D/pp" >/dev/null 2>&1; then fail "overwrote patches"; fi
+  rm -f "$D"/out/*; rm -rf "$D/x"
+  backup --offline --no-patches --allow-secrets; [ ! -e "$X/repos/0/patches" ] || fail "--no-patches"
+}
+
+t_patches_merges() {       # merge of upstream and an evil merge
+  new_clone "$1"; git checkout -q -b topic HEAD~1; commit n1 n1
+  git merge -q --no-commit origin/main >/dev/null 2>&1; echo evil >evil; git add evil; git commit -qm merge
+  git checkout -q --detach; commit d detached
+  backup; rewrite_origin "$D/origin"; restore_patches; ok grep -q 'merge commit' "$P/README.txt"
+  ok grep -q detached-HEAD "$P/README.txt"
+  cd "$D/dst/deep/clone"; git apply --index "$P"/0/patches/*heads-topic.diff
+  ok test "$(git write-tree)" = "$(git -C "$D/src/clone" rev-parse 'topic^{tree}')"
+}
+
+t_patches_submodule() {    # only the broken repository falls back
+  mkdir -p "$1"; git init -q "$1/sub"; (cd "$1/sub"; commit s s1; commit s s2)
+  new_clone "$1"; git submodule --quiet add "file://$1/sub" sub; git commit -qm addsub
+  (cd sub; git checkout -q -b w; commit s mine; echo d >s); echo m >a
+  git worktree add -q ../wt-a -b wa
+  backup; rewrite_origin "$1/sub"; restore_patches
+  ok test "$(cat "$D/dst/deep/clone/a")" = m
+  ok test -f "$D/dst/deep/wt-a/a"
+  ok test "$(git -C "$D/dst/deep/clone" rev-parse HEAD)" = "$(git rev-parse HEAD)"
+  ok test "$(git -C "$D/dst/deep/clone/sub" log --format=%s)" = rewritten
+  [ ! -e "$P/0" ] || fail "patches for a repository that was restored"
+  cd "$D/dst/deep/clone/sub"; git am -q "$P"/1/patches/*.mbox; ok test "$(cat s)" = mine
+}
+
+t_patches_bare() {
+  new_clone "$1"; cd "$D/src"; rm -rf clone; git clone -q --bare "file://$D/origin" clone; cd clone
+  git worktree add -q ../wt-a -b wa; (cd ../wt-a; commit w w; echo d >a)
+  backup; rewrite_origin "$D/origin"; restore_patches
+  ok test -f "$P/0/patches/worktree-0.diff"; ok git -C "$D/dst/deep/clone" rev-parse main
+}
+
+t_patches_unborn_root() {  # nothing to build on
+  new_clone "$1"; git checkout -q --orphan other; git rm -rqf .; commit o o; git checkout -q --orphan unborn; git rm -rqf .; echo q >q; git add q
+  backup; restore; same clone
+  "$SH" "$SCRIPT" --patches "$D/pp" >/dev/null 2>&1 || fail "--patches"
+  ok grep -q 'unrelated history' "$D/pp/README.txt"
+  git init -q "$D/e"; cd "$D/e"; git apply "$D"/pp/0/patches/*other.diff; ok test "$(cat o)" = o
+  git apply "$D/pp/0/patches/worktree-0.staged.diff"; ok test -f q
 }
 
 refused() { # PATTERN [args...]
