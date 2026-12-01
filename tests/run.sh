@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Joseph Annino
 # End-to-end tests: build a clone in a known state, back up, restore, compare.
 # Usage: tests/run.sh [test-name...]    (set BASH_UNDER_TEST to try another bash)
 set -euo pipefail

@@ -60,3 +60,9 @@ than origin cannot be contacted, what only it has is included, with a warning.
 
 `tests/run.sh` round-trips clones in many states and compares the results.
 `BASH_UNDER_TEST=/path/to/bash` selects another Bash.
+
+## License
+
+Copyright (C) 2026 Joseph Annino. Licensed under the GNU General Public License,
+version 2 or (at your option) any later version; see [LICENSE](LICENSE). It comes
+with no warranty.
