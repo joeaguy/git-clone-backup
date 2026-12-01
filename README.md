@@ -53,7 +53,9 @@ than origin cannot be contacted, what only it has is included, with a warning.
 - Absolute paths inside configuration or ignored files (such as virtualenvs) are
   not rewritten.
 - Restoring needs a git that understands the repository's extensions.
-- Unsupported, with an error: the reftable ref format and `core.worktree`.
+- Unsupported, with an error: the reftable ref format, `core.worktree`, and bare
+  repositories used with `--work-tree` (`--git-data-only` saves all but the files
+  of the latter).
   Unsupported, with a warning: a custom `lfs.storage`.
 
 ## Tests

@@ -330,6 +330,43 @@ t_bare() {
   for w in wt-a clone/in; do same "$w"; done
 }
 
+refused() { # PATTERN [args...]
+  local pat=$1; shift
+  if "$SH" "$TOOL" -o "$D/out" "$@" >"$D/log" 2>&1; then fail "not refused"; fi
+  grep -q -- "$pat" "$D/log" || { cat "$D/log"; fail "wrong error"; }
+  [ -z "$(ls -A "$D/out")" ] || fail "left files behind"
+}
+
+t_core_worktree() {
+  new_clone "$1"; mkdir "$D/away"
+  git config core.worktree "$D/away"; refused core.worktree .
+  git config --file .git/config core.worktree "$D/missing"; refused core.worktree .
+  git config --file .git/config --unset core.worktree
+  git config --file "$D/inc" core.worktree "$D/away"; git config include.path "$D/inc"; refused core.worktree .
+  git config --file .git/config --unset include.path
+  git config extensions.worktreeConfig true
+  git config --file .git/config.worktree core.worktree "$D/away"; refused core.worktree "$D/src/clone"
+  rm .git/config.worktree
+  git worktree add -q ../wt-a -b wa
+  git config --file .git/worktrees/wt-a/config.worktree core.worktree "$D/away"; refused core.worktree .
+  rm .git/worktrees/wt-a/config.worktree
+  git clone -q "file://$D/origin" nest; git config --file nest/.git/config core.worktree "$D/away"
+  rc=0; "$SH" "$TOOL" -o "$D/out" . >"$D/log" 2>&1 || rc=$?
+  [ $rc = 2 ] || { cat "$D/log"; fail "nested: exit $rc, expected 2"; }
+  ok grep -q 'NOT BACKED UP: files of nested' "$D/log"
+}
+
+t_bare_with_work_tree() {  # dotfiles style
+  new_clone "$1"; refused 'only for bare' --git-data-only .
+  cd "$D/src"; rm -rf clone; git clone -q --bare "file://$D/origin" clone; mkdir "$D/home"
+  git --git-dir=clone --work-tree="$D/home" checkout -q -f; echo changed >"$D/home/a"
+  (cd "$D/home"; export GIT_DIR="$D/src/clone" GIT_WORK_TREE="$D/home"; commit c local; echo st >"sp ace"; git add "sp ace")
+  refused 'used with --work-tree' clone
+  backup --git-data-only; restore; summary_has 'git data only'
+  ok test "$(git -C "$D/dst/deep/clone" rev-parse main)" = "$(git -C clone rev-parse main)"
+  ok git -C "$D/dst/deep/clone" cat-file -e ":sp ace"
+}
+
 t_unborn_detached() { new_clone "$1"; git checkout -q --orphan nothing; git rm -rqf . ; echo f >f; git add f; echo g >g; roundtrip; }
 t_detached() { new_clone "$1"; git checkout -q HEAD~1; commit d detached; roundtrip; }
 t_reflog_only() { new_clone "$1"; commit a lost; git reset -q --hard HEAD~1; roundtrip; }

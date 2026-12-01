@@ -29,6 +29,8 @@ Options:
       --no-reflogs      leave out reflogs (stashes are always kept)
       --origin NAME     remote to treat as the origin (default: origin)
       --offline         do not contact remotes; trust local remote-tracking refs
+      --git-data-only   for a bare repository with an index, which suggests it is
+                        used with --work-tree: back it up without those files
       --allow-secrets   do not ask before archiving likely credentials
       --verify          restore into a temporary directory and compare
   -n, --dry-run         print the summary; keep nothing
@@ -71,7 +73,7 @@ inside() { [ "$1" = "$2" ] || [ "${1#"${2%/}"/}" != "$1" ]; }   # inside PATH DI
 
 # ---------------------------------------------------------------- options
 
-OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 OFFLINE=0 SECRETS=0 VERIFY=0 DRY=0
+OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 OFFLINE=0 GIT_DATA_ONLY=0 SECRETS=0 VERIFY=0 DRY=0
 set_repo() { [ -z "$REPO" ] || die "too many arguments"; REPO=$1; }
 while [ $# -gt 0 ]; do
   case $1 in
@@ -82,6 +84,7 @@ while [ $# -gt 0 ]; do
     --no-ignored) IGNORED=0 ;;
     --no-reflogs) REFLOGS=0 ;;
     --offline) OFFLINE=1 ;;
+    --git-data-only) GIT_DATA_ONLY=1 ;;
     --allow-secrets) SECRETS=1 ;;
     --verify) VERIFY=1 ;;
     -n|--dry-run) DRY=1 ;;
@@ -110,11 +113,18 @@ sha256() {
 start=$(abs_dir "$REPO") || die "no such directory: $REPO"
 common=$(git -C "$start" rev-parse --git-common-dir) || die "not a git repository: $start"
 common=$(cd "$start" && abs_dir "$common") || die "cannot resolve the git directory"
-[ -z "$(git config -f "$common/config" core.worktree || true)" ] ||
+# core.worktree in effect for a git directory, from any config file (including
+# config.worktree and includes). --work-tree keeps git from entering the path.
+core_worktree() { git --git-dir="$1" --work-tree=/ config core.worktree || true; }
+[ -z "$(core_worktree "$common")" ] ||
   die "repositories with core.worktree set are not supported (for a submodule, back up its superproject)"
 
 if [ "$(git config -f "$common/config" --type=bool core.bare || echo false)" = true ]; then
   main_root=''
+  # Git only writes an index here when used with --work-tree (dotfiles style).
+  if [ -f "$common/index" ] && [ $GIT_DATA_ONLY = 0 ]; then
+    die "this bare repository has an index, so it seems to be used with --work-tree; changes to files there cannot be backed up (--git-data-only backs up the rest)"
+  fi
 elif [ "${common##*/}" = .git ]; then
   main_root=${common%/.git}
 else
@@ -123,6 +133,7 @@ else
   main_root=$(abs_dir "$(git -C "$start" rev-parse --show-toplevel)")
 fi
 TOP=${main_root:-$common}
+[ $GIT_DATA_ONLY = 0 ] || [ -z "$main_root" ] || die "--git-data-only is only for bare repositories"
 git config -f "$common/config" --get-all "remote.$ORIGIN.url" >/dev/null ||
   die "no remote named '$ORIGIN'; use --origin NAME"
 
@@ -235,7 +246,7 @@ find_nested() {
       if [ $known = 1 ]; then SKIP+=("$d"); continue; fi
     elif target=$(git -C "$root" rev-parse --absolute-git-dir 2>/dev/null) &&
          [ "$(abs_dir "$target")" = "$root/.git" ] &&
-         [ -z "$(git config -f "$root/.git/config" core.worktree || true)" ]; then
+         [ -z "$(core_worktree "$root/.git")" ]; then
       SKIP+=("$d")
       if [ $IGNORED = 0 ] && gw check-ignore -q -- "${d#./}"; then continue; fi
       if [ "$queue" = 1 ]; then
@@ -248,7 +259,12 @@ find_nested() {
     # Not a repository we can re-clone: keep the files as they are.
     SKIP+=("$d")
     if [ $IGNORED = 0 ] && gw check-ignore -q -- "${d#./}"; then continue; fi
-    [ "$queue" = 0 ] || warn "copied verbatim (its .git is not a usable clone): $root"
+    if [ "$queue" = 0 ]; then :
+    elif [ -d "$root/.git" ] && p=$(core_worktree "$root/.git" 2>/dev/null) && [ -n "$p" ]; then
+      omit "files of nested repository $root: core.worktree is set to $p (its own directory is copied verbatim)"
+    else
+      warn "copied verbatim (its .git is not a usable clone): $root"
+    fi
     RAW+=("$d")
   done <"$out/dotgit"
 }
@@ -730,6 +746,10 @@ list_worktrees() {
   if [ -n "$R_ROOT" ]; then WT_REL+=(.) WT_ADMIN+=("$R_GITDIR") WT_ROOT+=("$R_ROOT"); fi
   for a in "$R_GITDIR"/worktrees/*; do
     [ -f "$a/gitdir" ] || continue
+    if [ -f "$a/config.worktree" ] &&
+       [ -n "$(git config --includes -f "$a/config.worktree" core.worktree || true)" ]; then
+      die "a worktree with core.worktree set is not supported: $a"
+    fi
     g=$(cat "$a/gitdir")
     case $g in /*) ;; *) g=$a/$g ;; esac
     g=${g%/.git}
@@ -917,6 +937,7 @@ check_unchanged() {
 
 # ---------------------------------------------------------------- run
 
+[ $GIT_DATA_ONLY = 0 ] || warn "git data only: files in any --work-tree used with this bare repository are not included"
 enqueue top "$common" "$main_root" - .
 i=0
 while [ $i -lt ${#Q_KIND[@]} ]; do    # the queue grows as we go
