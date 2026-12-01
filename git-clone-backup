@@ -190,6 +190,9 @@ gw() {
     GIT_OBJECT_DIRECTORY=$R_ODB xgit "$@")
 }
 
+# With a worktree's private git directory, whether or not its files exist.
+ga() { (cd "$1" && GIT_DIR=$1 GIT_WORK_TREE=$TMP/empty && export GIT_DIR GIT_WORK_TREE && shift && xgit "$@"); }
+
 # ---------------------------------------------------------------- worktrees
 
 # True if $1 (relative to cwd) exists and no parent directory is a symlink.
@@ -463,8 +466,8 @@ capture_worktree() {
     fi
   fi
   relpath "$TOP" "$W_ROOT" >"$dir/path"
-  branch=$(sed 's#^ref: refs/heads/##' "$W_ADMIN/HEAD")
-  grep -q '^ref: ' "$W_ADMIN/HEAD" || branch="detached at $(printf %.12s "$branch")"
+  if branch=$(ga "$W_ADMIN" symbolic-ref -q HEAD); then branch=${branch#refs/heads/}
+  else branch="detached at $(ga "$W_ADMIN" rev-parse --short HEAD)"; fi
   if [ ! -d "$W_ROOT" ]; then
     warn "worktree directory is missing, only its git metadata is kept: $W_ROOT"
     printf '  Worktree %s (DIRECTORY MISSING) [%s]\n' "$(cat "$dir/path")" "$branch"
@@ -496,7 +499,13 @@ capture_worktree() {
   ops=''
   for f in MERGE_HEAD:merge CHERRY_PICK_HEAD:cherry-pick REVERT_HEAD:revert \
            rebase-merge:rebase rebase-apply:rebase/am BISECT_LOG:bisect; do
-    [ ! -e "$W_ADMIN/${f%%:*}" ] || ops="$ops ${f#*:}"
+    if [ -e "$W_ADMIN/${f%%:*}" ]; then ops="$ops ${f#*:}"
+    else
+      case $f in    # refs, so not files in the reftable format
+        CHERRY_PICK_HEAD:*|REVERT_HEAD:*)
+          if ga "$W_ADMIN" rev-parse -q --verify "${f%%:*}" >/dev/null; then ops="$ops ${f#*:}"; fi ;;
+      esac
+    fi
   done
   [ -z "$ops" ] || printf '    In progress:%s\n' "$ops"
   if ! (W_IDX=$W_STATUS_IDX; gw diff-index --cached --name-status -z HEAD -- 2>/dev/null) >"$tmp/staged.z"; then
@@ -592,6 +601,12 @@ capture_objects() {
       [ ! -d "$f/$r" ] || find "$f/$r" -type f -exec cat {} + >>"$t/weak.raw"
     done
   done
+  if [ $R_REFTABLE = 1 ]; then    # HEAD, ORIG_HEAD, refs/bisect and so on
+    for f in "$R_GITDIR" "$R_GITDIR"/worktrees/*; do
+      [ -d "$f" ] || continue
+      ga "$f" for-each-ref --include-root-refs --format='%(objectname)' >>"$t/weak.raw"
+    done
+  fi
   hex_names "$t/weak.raw" | sort -u | present_only >"$t/weak"
 
   find_baseline "$t"
@@ -687,7 +702,8 @@ capture_lfs() {
 capture_gitdir() {
   local t=$1 d prune=(-path ./objects -o -path ./refs -o -path ./packed-refs -o -path ./modules
     -o -path ./lfs -o -path './worktrees/*/modules' -o -path ./shallow -o -path ./config
-    -o -path ./gc.pid -o -path './fsmonitor--daemon*' -o -path './*.lock' ! -path './*/*')
+    -o -path ./gc.pid -o -path './fsmonitor--daemon*' -o -path './*.lock' ! -path './*/*'
+    -o -path './reftable/*.lock' -o -path './worktrees/*/reftable/*.lock')
   if [ -z "$R_ROOT" ] && [ "$R_KIND" = top ]; then
     # Bare repository: worktrees are often placed inside it.
     for d in ${WT_ROOT[@]+"${WT_ROOT[@]}"}; do
@@ -711,10 +727,23 @@ capture_gitdir() {
     die "could not archive $R_GITDIR"
 }
 
+reftables() { # identifies the exact state of all refs and reflogs
+  local f
+  for f in "$R_GITDIR" "$R_GITDIR"/worktrees/*; do
+    [ ! -f "$f/reftable/tables.list" ] || { echo "$f"; cat "$f/reftable/tables.list"; }
+  done
+}
+
 capture_refs() { # OUT_REFS OUT_SYMREFS
   local f
   gd for-each-ref --format='%(objectname) %(refname) %(symref)' |
     awk 'NF == 2 && $2 !~ /^refs\/(bisect|worktree|rewritten)\// {print}' >"$1"
+  if [ $R_REFTABLE = 1 ]; then    # symbolic refs travel inside the tables
+    : >"$2"
+    reftables >"$2.tables"
+    return 0
+  fi
+  : >"$2.tables"
   (cd "$R_GITDIR" && find refs -type f -exec grep -l '^ref: ' {} + || true) | sort |
     while IFS= read -r f; do
       printf '%s %s\n' "$f" "$(sed -n 's/^ref: *//p' "$R_GITDIR/$f")"
@@ -735,6 +764,11 @@ TOTAL_BYTES=0
 repo_vars() { # INDEX
   R_ID=$1 R_KIND=${Q_KIND[$1]} R_GITDIR=${Q_GITDIR[$1]} R_ROOT=${Q_ROOT[$1]}
   R_BASE=${R_ROOT:-$R_GITDIR} R_DIR=$STAGE/repos/$1 R_ODB=$TMP/r$1/objects
+  case $(git config -f "$R_GITDIR/config" extensions.refstorage || true) in
+    ''|files) R_REFTABLE=0 ;;
+    reftable) R_REFTABLE=1 ;;
+    *) die "$R_BASE uses an unknown ref storage format" ;;
+  esac
   R_LABEL=$(relpath "$TOP" "$R_BASE")
   [ "$R_LABEL" != . ] || R_LABEL="the repository"
 }
@@ -839,7 +873,9 @@ summarize_repo() {
     if [ -f "$R_GITDIR/info/$f" ] && grep -qv '^#' "$R_GITDIR/info/$f"; then echo "info/$f"; fi
   done >"$t/info"
   show_list "Local git info files" "$t/info" 10
-  if [ $REFLOGS = 1 ] && [ -d "$R_GITDIR/logs" ]; then
+  if [ $R_REFTABLE = 1 ]; then
+    printf '    Reflogs: %s (reftable format)\n' "$(gd reflog list | wc -l | tr -d ' ')"
+  elif [ $REFLOGS = 1 ] && [ -d "$R_GITDIR/logs" ]; then
     printf '    Reflogs: %s\n' "$(find "$R_GITDIR/logs" -type f | wc -l | tr -d ' ')"
   fi
   git config -f "$R_DIR/config" --list | redact |
@@ -876,8 +912,10 @@ capture_repo() {
   say "Reading ${R_LABEL}..."
   mkdir -p "$R_DIR/wt" "$R_ODB/info" "$R_ODB/pack"
   abs_dir "$R_GITDIR/objects" >"$R_ODB/info/alternates"
-  [ "$(git config -f "$R_GITDIR/config" extensions.refstorage || true)" != reftable ] ||
-    die "${R_LABEL} uses the reftable ref format, which is not supported yet"
+  if [ $R_REFTABLE = 1 ]; then
+    [ $REFLOGS = 1 ] || die "--no-reflogs is not possible: ${R_LABEL} uses the reftable format, which stores reflogs with the refs"
+    : >"$R_DIR/reftable"
+  fi
   for f in "$R_GITDIR"/*.lock; do
     [ ! -e "$f" ] || warn "lock file present (git running, or crashed?): $f"
   done
@@ -891,7 +929,8 @@ capture_repo() {
   for w in ${WT_ADMIN[@]+"${WT_ADMIN[@]}"}; do OWNED+=("$w"); done
   [ "$R_KIND" = module ] || enqueue_modules
 
-  capture_refs "$R_DIR/refs" "$R_DIR/symrefs"
+  capture_refs "$R_DIR/refs" "$t/symrefs"
+  cp "$t/symrefs" "$R_DIR/symrefs"
   capture_objects "$t"
   capture_gitdir "$t"
   check_config
@@ -910,8 +949,9 @@ check_unchanged() {
     repo_vars $i
     t=$TMP/r$i
     capture_refs "$t/refs2" "$t/symrefs2"
-    for p in refs symrefs; do
-      cmp -s "$t/${p}2" "$R_DIR/$p" || die "$p of ${R_LABEL} changed during the backup; try again"
+    cp "$R_DIR/refs" "$t/refs"
+    for p in refs symrefs symrefs.tables; do
+      cmp -s "$t/$p" "$t/${p/refs/refs2}" || die "refs of ${R_LABEL} changed during the backup; try again"
     done
     cmp -s "$R_GITDIR/config" "$R_DIR/config" || die "config of ${R_LABEL} changed during the backup; try again"
     list_worktrees
@@ -1054,7 +1094,6 @@ git_ver=$(git --version | sed -E 's/[^0-9]*([0-9]+)\.([0-9]+).*/\1 \2/')
   die "git 2.29 or newer is required"
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars)
-export GIT_DEFAULT_REF_FORMAT=files
 
 if [ -n "$ARCHIVE_SHA256" ]; then
   if command -v sha256sum >/dev/null; then sum=$(sha256sum <"$ARCHIVE"); else sum=$(shasum -a 256 <"$ARCHIVE"); fi
@@ -1150,7 +1189,9 @@ restore_repo() {
   printf '%s' "$GD" >"$R/gd"
   mkdir -p "$BASE" "$GD"
   # A bare init puts the git directory exactly at $GD; config is replaced below.
-  git init -q --bare --template= --object-format="$(cat "$R/objfmt")" "$GD"
+  f=files
+  [ ! -f "$R/reftable" ] || f=reftable
+  GIT_DEFAULT_REF_FORMAT=$f git init -q --bare --template= --object-format="$(cat "$R/objfmt")" "$GD"
   # Filesystem traits belong to this machine, not the source.
   if [ "$(uname -s)" != "$SOURCE_OS" ]; then
     for k in core.filemode core.ignorecase core.precomposeunicode core.symlinks; do
@@ -1198,11 +1239,16 @@ restore_repo() {
   # 2. Objects and refs that exist only in the backup.
   if [ -f "$R/objects.pack" ]; then gd index-pack --stdin <"$R/objects.pack" >/dev/null; fi
   [ ! -f "$R/shallow" ] || cat "$R/shallow" >"$GD/shallow"
-  gd for-each-ref --format='option no-deref%0adelete %(refname)' >"$WORK/del"
-  gd update-ref --stdin <"$WORK/del"
-  awk '{print "option no-deref\nupdate " $2 " " $1}' "$R/refs" >"$WORK/new"
-  gd update-ref --stdin <"$WORK/new"
-  while read -r ref f; do gd symbolic-ref "$ref" "$f"; done <"$R/symrefs"
+  if [ -f "$R/reftable" ]; then
+    # The tables hold all refs and reflogs; step 3 puts the saved ones in place.
+    rm -rf -- "${GD:?}/reftable"
+  else
+    gd for-each-ref --format='option no-deref%0adelete %(refname)' >"$WORK/del"
+    gd update-ref --stdin <"$WORK/del"
+    awk '{print "option no-deref\nupdate " $2 " " $1}' "$R/refs" >"$WORK/new"
+    gd update-ref --stdin <"$WORK/new"
+    while read -r ref f; do gd symbolic-ref "$ref" "$f"; done <"$R/symrefs"
+  fi
 
   # 3. The rest of the git directory, including HEADs, indexes and reflogs.
   rm -rf -- "${GD:?}/logs"

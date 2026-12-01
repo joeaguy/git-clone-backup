@@ -330,6 +330,48 @@ t_bare() {
   for w in wt-a clone/in; do same "$w"; done
 }
 
+has_reftable() {
+  git init -q "$1" && [ "$(git -C "$1" config extensions.refstorage)" = reftable ]
+}
+
+t_reftable() {
+  export GIT_DEFAULT_REF_FORMAT=reftable
+  mkdir -p "$1"
+  has_reftable "$1/probe" 2>/dev/null || { echo "skipped: needs git 2.45"; return 0; }
+  local u
+  for u in clean everything worktrees rebase bisect submodule nested bare detached reflog_only \
+           unborn_detached origin_rewritten; do
+    echo "reftable: $u"
+    "t_$u" "$1/$u"
+    ok git -C "$D/dst/deep/clone" rev-parse --git-dir
+    [ "$(git -C "$D/dst/deep/clone" config extensions.refstorage)" = reftable ] || fail "not reftable"
+  done
+  # state that is a file in the files format, reachable only through it
+  new_clone "$1/pick"
+  git checkout -q -b x HEAD~1; commit a x1; git checkout -q -b y HEAD~1; commit a y1
+  git cherry-pick x >/dev/null 2>&1 || true
+  git update-ref ORIG_HEAD "$(git commit-tree -m onlyorig 'HEAD^{tree}')"
+  git symbolic-ref refs/heads/dangling refs/heads/nowhere
+  roundtrip; summary_has 'In progress: cherry-pick'
+  ok test "$(git -C "$D/dst/deep/clone" log -1 --format=%s ORIG_HEAD)" = onlyorig
+  ok test "$(git -C "$D/dst/deep/clone" symbolic-ref refs/heads/dangling)" = refs/heads/nowhere
+  ok test "$(git -C "$D/dst/deep/clone" rev-parse CHERRY_PICK_HEAD)" = "$(git rev-parse x)"
+  rm -f "$D"/out/*; refused 'no-reflogs' --no-reflogs .
+  # restored repository is usable
+  cd "$D/dst/deep/clone"; git checkout -q -f -b after; commit z z
+}
+
+t_reftable_mixed() {     # each repository keeps its own format
+  mkdir -p "$1"
+  (export GIT_DEFAULT_REF_FORMAT=reftable; has_reftable "$1/probe" 2>/dev/null) || { echo "skipped: needs git 2.45"; return 0; }
+  export GIT_DEFAULT_REF_FORMAT=files
+  new_clone "$1"; GIT_DEFAULT_REF_FORMAT=reftable git clone -q "file://$D/origin" nest
+  (cd nest; commit a n; echo s >c; git stash -q)
+  roundtrip; same clone/nest
+  ok test "$(git -C "$D/dst/deep/clone/nest" config extensions.refstorage)" = reftable
+  ok test -z "$(git -C "$D/dst/deep/clone" config extensions.refstorage)"
+}
+
 refused() { # PATTERN [args...]
   local pat=$1; shift
   if "$SH" "$TOOL" -o "$D/out" "$@" >"$D/log" 2>&1; then fail "not refused"; fi
@@ -372,6 +414,7 @@ t_detached() { new_clone "$1"; git checkout -q HEAD~1; commit d detached; roundt
 t_reflog_only() { new_clone "$1"; commit a lost; git reset -q --hard HEAD~1; roundtrip; }
 
 t_no_reflogs() {
+  export GIT_DEFAULT_REF_FORMAT=files
   new_clone "$1"; commit a lost; git reset -q --hard HEAD~1; echo s >a; git stash -q; echo t >a; git stash -q
   backup --no-reflogs; restore
   ok test "$(git -C "$D/dst/deep/clone" stash list | wc -l | tr -d ' ')" = 2
