@@ -26,7 +26,7 @@ is never modified.
 - Commits, branches, tags, notes and other refs no remote has
 - Stashes, reflogs, and commits only they reach
 - Staged, unstaged, deleted and untracked files, empty directories, and ignored
-  files (skip those with `--no-ignored`)
+  files (skip those with `--no-ignored`, or some of them with `--exclude`)
 - Linked worktrees, restored at the same path *relative to* the main clone
 - Merges, rebases, cherry-picks, reverts and bisects in progress
 - Configuration, remotes, hooks, `info/*`, sparse checkout, rerere, and whatever
@@ -56,6 +56,31 @@ reflogs get no patches. Merge commits are only in the combined diffs.
 
 Patches inevitably contain the few fetchable lines around a change, and binary
 patches may contain the old version of a file. `--no-patches` leaves them out.
+
+## Large repositories
+
+`-v` shows how long each step takes. Worktrees are scanned one at a time, and
+each costs about as much as a `git status` that lists ignored files. Then they
+are all scanned again, to make sure nothing changed during the backup. Meanwhile
+all fetchable history is walked in the background, so that individual files and
+trees the remotes already have are left out too. Archives are compressed with
+`pigz` (parallel gzip) when it is installed.
+
+What can be traded away for speed:
+
+| Option | Saves | Cost |
+| --- | --- | --- |
+| `--no-ignored` | archiving build output, dependencies and caches | they must be regenerated |
+| `--exclude PATTERN` | the same, for chosen ignored paths | those must be regenerated |
+| `--no-recheck` | the second scan of every worktree | a file changed mid-backup may be saved half-written, or out of step with the rest |
+| `--fast-objects` | the walk of all fetchable history | the object pack may hold files and trees the remotes also have (never whole commits) |
+| `--fast-compress` | compression time | a larger archive |
+| no `--verify` | a whole test restore | no proof that it restores |
+
+A backup fails with "changed during the backup" when something keeps writing
+files in a worktree, such as a server writing logs. Its message names the first
+changed file. Leave out ignored files like that with `--exclude` (for example
+`--exclude 'server/*/logs'`), or stop what writes them.
 
 ## Limits
 

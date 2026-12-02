@@ -65,14 +65,22 @@ git_print() {
    echo "-- fsck"; git fsck --connectivity-only 2>&1 | grep -v dangling || true)
 }
 
-# snapshot of raw source bytes, to prove the tool is read-only
-raw_print() { (cd "$1" && find . -type f -print0 | xargs -0 ls -ln --  | sort; find . -type f -print0 | xargs -0 cat | sum); }
+# snapshot of raw source bytes, to prove the tool is read-only. Without dates:
+# ls shows the year for files dated in the future, which a clock correction
+# (frequent under WSL) can cause. Modification times are checked with -newer.
+raw_print() {
+  (cd "$1" && find . -type f -print0 | xargs -0 ls -ln -- | awk '{$6 = $7 = $8 = ""; print}' | sort
+   find . -type f -print0 | xargs -0 cat | sum)
+}
 
 backup() { # extra args
   raw_print "$D/src" >"$D/raw1"
+  : >"$D/marker"
   "$SH" "$TOOL" -o "$D/out" "$@" "$D/src/clone" >"$D/log" 2>&1 || { cat "$D/log"; fail "backup exited $?"; }
   raw_print "$D/src" >"$D/raw2"
   ok diff "$D/raw1" "$D/raw2"
+  find "$D/src" -newer "$D/marker" ! -type d >"$D/newer"
+  [ ! -s "$D/newer" ] || { cat "$D/newer"; fail "backup modified the source"; }
   ARCHIVE=$(ls "$D"/out/*.tar.gz)
   SCRIPT=$(ls "$D"/out/*.restore.sh)
   mkdir -p "$D/x"; tar -xzf "$ARCHIVE" -C "$D/x"
@@ -153,7 +161,8 @@ t_worktrees() {
   ok grep -q 'keep it' "$D/dst/deep/clone/.git/worktrees/wt-b/locked"
   ok test "$(git -C "$D/dst/deep/wt-a" config some.key)" = val
   # from inside a linked worktree
-  "$SH" "$TOOL" -n "$D/src/wt-a" 2>/dev/null | grep -q 'Worktree ../wt-b' || fail "not usable from a worktree"
+  "$SH" "$TOOL" -n "$D/src/wt-a" >"$D/wt-a.out" 2>/dev/null
+  grep -q 'Worktree ../wt-b' "$D/wt-a.out" || fail "not usable from a worktree"
 }
 
 t_merge_conflict() {
@@ -248,7 +257,8 @@ t_exact_pack() {         # a blob deep in origin history is not archived
   backup; restore; same clone
   ok test "$(git rev-parse HEAD:copy)" = "$blob"
   git init -q "$D/p"; cp "$X/repos/0/objects.pack" "$D/p/x.pack"
-  (cd "$D/p"; git index-pack x.pack >/dev/null; git verify-pack -v x.pack) | grep -q "^$blob" && fail "fetchable blob archived"
+  (cd "$D/p"; git index-pack x.pack >/dev/null; git verify-pack -v x.pack) >"$D/vp"
+  grep -q "^$blob" "$D/vp" && fail "fetchable blob archived"
   true
 }
 
@@ -620,7 +630,8 @@ t_safety() {
   ok test "$(cat "$D/dst/deep/clone/keep")" = keep
   rm -rf "$D/dst/deep/clone"
   if "$SH" "$TOOL" -o . . >"$D/log" 2>&1; then fail "allowed output inside repo"; fi
-  "$SH" "$SCRIPT" --summary | grep -q 'GIT CLONE BACKUP' || fail "--summary"
+  "$SH" "$SCRIPT" --summary >"$D/summary.out"
+  grep -q 'GIT CLONE BACKUP' "$D/summary.out" || fail "--summary"
   "$SH" "$X/restore.sh" --archive "$ARCHIVE" "$D/dst/deep/two" >/dev/null 2>&1 || fail "embedded restore.sh"
   printf x >>"$ARCHIVE"
   if "$SH" "$SCRIPT" "$D/dst/deep/clone" >"$D/rlog" 2>&1; then fail "accepted damaged archive"; fi
@@ -652,6 +663,65 @@ t_verify_offline_dry() {
   "$SH" "$TOOL" --offline -o "$D/out" . >/dev/null 2>&1 || fail offline
 }
 
+t_newline_paths() {       # names the fast paths cannot hold use the exact, slow ones
+  new_clone "$1"; printf '* text=auto\n' >.gitattributes
+  n1=$(printf 'c\nr'); n2=$(printf 's\nk'); n3=$(printf 'h\nd')
+  printf 'a\r\nb\r\n' >"$n1"; printf 'a\r\n' >crlf; echo s >"$n2"; echo h >"$n3"
+  git add -A 2>/dev/null; git commit -qm newlines
+  git update-index --skip-worktree "$n2"; echo hidden >"$n2"
+  git update-index --assume-unchanged "$n3"; echo hidden2 >"$n3"
+  roundtrip
+}
+t_speed_options() {
+  new_clone "$1"
+  (cd "$D/origin"; commit a mid; commit a last); git pull -q
+  blob=$(git rev-parse HEAD~1:a)    # at no remote tip
+  echo mid >copy; git add copy; git commit -qm "re-adds old blob"
+  git worktree add -q inner -b wi; (cd inner; echo in >a; mkdir e)
+  backup -v --fast-objects --no-recheck --fast-compress; restore; same clone clone/inner
+  summary_has 'fast objects'; summary_has 'NOT rechecked'
+  ok grep -q 'Not walking fetchable history' "$D/log"
+  ok grep -q 'Compressing with [a-z]* -1' "$D/log"
+  # the trade-off: an object the remote also has is kept
+  pack_objects; ok git cat-file -e "$blob"
+  git init -q "$D/p"; cp "$X/repos/0/objects.pack" "$D/p/x.pack"
+  (cd "$D/p"; git index-pack x.pack >/dev/null; git verify-pack -v x.pack) >"$D/vp"
+  grep -q "^$blob" "$D/vp" || fail "--fast-objects changed nothing"
+}
+t_changed_during() {      # a same-size rewrite while archiving is caught
+  new_clone "$1"; echo aaaa >u
+  mkdir "$D/bin"; real=$(command -v tar)
+  printf '#!/bin/sh\ncase "$*" in *files.tar*) sleep 1; echo bbbb >"%s/u" ;; esac\nexec "%s" "$@"\n' \
+    "$PWD" "$real" >"$D/bin/tar"
+  chmod +x "$D/bin/tar"
+  if PATH=$D/bin:$PATH "$SH" "$TOOL" -o "$D/out" "$D/src/clone" >"$D/log" 2>&1; then fail "not detected"; fi
+  ok grep -q 'changed during the backup (first: u)' "$D/log"
+  ok test -z "$(ls "$D/out")"
+  echo aaaa >u
+  PATH=$D/bin:$PATH "$SH" "$TOOL" -o "$D/out" --no-recheck "$D/src/clone" >"$D/log" 2>&1 || { cat "$D/log"; fail "--no-recheck"; }
+}
+t_exclude() {             # leaves out ignored files, and nested repositories among them
+  new_clone "$1"; printf 'logs/\nnode_modules/\n*.ig\nkeep/\n' >.gitignore; git add .gitignore; git commit -qm ig
+  mkdir -p logs web/node_modules/m keep/node_modules; echo l >logs/x; echo m >web/node_modules/m/y; echo k >keep/k
+  echo n >keep/node_modules/n; echo i >x.ig; mkdir web/node_modules/empty
+  git init -q logs/repo; (cd logs/repo; commit r r)
+  mkdir -p "$D/bin"; real=$(command -v tar)
+  printf '#!/bin/sh\ncase "$*" in *files.tar*) sleep 1; echo more >>"%s/logs/x" ;; esac\nexec "%s" "$@"\n' \
+    "$PWD" "$real" >"$D/bin/tar"
+  chmod +x "$D/bin/tar"
+  # logs/x keeps changing, but is left out
+  PATH=$D/bin:$PATH "$SH" "$TOOL" -o "$D/out" --exclude logs/ --exclude './*node_modules' --exclude '*.ig' \
+    "$D/src/clone" >"$D/log" 2>&1 || { cat "$D/log"; fail "backup"; }
+  SCRIPT=$(ls "$D"/out/*.restore.sh); mkdir "$D/x"; tar -xzf "$D"/out/*.tar.gz -C "$D/x"; X=$(echo "$D"/x/*)
+  restore
+  summary_has 'Ignored files left out by --exclude: 4'; summary_has "except --exclude logs \*node_modules"
+  for f in logs web/node_modules x.ig keep/node_modules; do
+    ok test ! -e "$D/dst/deep/clone/$f"
+  done
+  ok test "$(cat "$D/dst/deep/clone/keep/k")" = k
+  ok grep -q 'Reading the repository' "$D/log"
+  if grep -q 'Reading logs/repo' "$D/log"; then fail "excluded nested repository read"; fi
+}
 t_odd_paths() {
   new_clone "$1/a b'c"; echo d >a; git worktree add -q "../w t" -b wt; echo e >"../w t/e"; roundtrip; same "w t"
 }
