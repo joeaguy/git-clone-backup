@@ -26,6 +26,9 @@ Options:
                         (default: current directory, or the directory that
                         contains the clone when run from inside it)
       --no-ignored      leave out files ignored by .gitignore
+      --exclude PATTERN leave out ignored files and directories matching
+                        PATTERN, relative to each worktree; * also matches /
+                        (example: --exclude 'server/*/logs'). Repeatable
       --no-reflogs      leave out reflogs (stashes are always kept)
       --no-patches      do not store patches; they let changes be recovered if
                         history they build on disappears from the remotes
@@ -35,6 +38,16 @@ Options:
                         used with --work-tree: back it up without those files
       --allow-secrets   do not ask before archiving likely credentials
       --verify          restore into a temporary directory and compare
+
+Speed (each trades something away; see README.md):
+      --fast-objects    do not walk all fetchable history; the object pack may
+                        then hold some files and trees the remotes also have
+                        (never whole commits)
+      --no-recheck      do not re-scan at the end to make sure nothing changed
+                        while the backup was being made
+      --fast-compress   compress faster, but the archive is larger
+                        (pigz is used instead of gzip whenever it is installed)
+
   -v, --verbose         explain each step and list every file (on stderr)
   -n, --dry-run         print the summary; keep nothing
   -h, --help            show this help
@@ -52,6 +65,7 @@ redact() { sed -E 's#(://)[^/@[:space:]]+@#\1***@#g'; }
 nul_lines() { tr '\n\000' '?\n' <"$1"; }                # NUL list -> safe lines
 count_nul() { tr -dc '\000' <"$1" | wc -c | tr -d ' '; }
 count_lines() { wc -l <"$1" | tr -d ' '; }
+has_newline() { [ "$(tr -dc '\n' <"$1" | wc -c)" -gt 0 ]; }
 hex_names() { grep -hoE '[0-9a-f]{40}([0-9a-f]{24})?' "$@" 2>/dev/null || true; }
 
 WARN_FILE='' INCOMPLETE=0
@@ -87,7 +101,14 @@ inside() { [ "$1" = "$2" ] || [ "${1#"${2%/}"/}" != "$1" ]; }   # inside PATH DI
 # ---------------------------------------------------------------- options
 
 OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 PATCHES=1 OFFLINE=0 GIT_DATA_ONLY=0 SECRETS=0 VERIFY=0 DRY=0 VERBOSE=0
+FAST_OBJECTS=0 RECHECK=1 LEVEL=6 BG_PID='' EXCLUDES=()
 set_repo() { [ -z "$REPO" ] || die "too many arguments"; REPO=$1; }
+add_exclude() {
+  local p=${1#./}
+  while [ "$p" != "${p%/}" ]; do p=${p%/}; done
+  [ -n "$p" ] || die "--exclude needs a pattern"
+  EXCLUDES+=("$p")
+}
 while [ $# -gt 0 ]; do
   case $1 in
     -o|--output) [ $# -ge 2 ] || die "$1 needs a directory"; OUT=$2; shift ;;
@@ -95,12 +116,17 @@ while [ $# -gt 0 ]; do
     --origin) [ $# -ge 2 ] || die "$1 needs a name"; ORIGIN=$2; shift ;;
     --origin=*) ORIGIN=${1#*=} ;;
     --no-ignored) IGNORED=0 ;;
+    --exclude) [ $# -ge 2 ] || die "$1 needs a pattern"; add_exclude "$2"; shift ;;
+    --exclude=*) add_exclude "${1#*=}" ;;
     --no-reflogs) REFLOGS=0 ;;
     --no-patches) PATCHES=0 ;;
     --offline) OFFLINE=1 ;;
     --git-data-only) GIT_DATA_ONLY=1 ;;
     --allow-secrets) SECRETS=1 ;;
     --verify) VERIFY=1 ;;
+    --fast-objects) FAST_OBJECTS=1 ;;
+    --no-recheck) RECHECK=0 ;;
+    --fast-compress) LEVEL=1 ;;
     -n|--dry-run) DRY=1 ;;
     -v|--verbose) VERBOSE=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -170,7 +196,17 @@ for f in "$OUT/$NAME.tar.gz" "$OUT/$NAME.restore.sh"; do
 done
 WORK=$(mktemp -d "$OUT/.$PROG.XXXXXX") || die "cannot write to $OUT"
 DONE=0
+# Stop a background job and everything it started.
+kill_tree() {
+  local c
+  for c in $( { ps -eo pid=,ppid= 2>/dev/null || ps -o pid=,ppid=; } | awk -v p="$1" '$2 == p {print $1}'); do
+    kill_tree "$c"
+  done
+  kill "$1" 2>/dev/null || true
+}
+
 cleanup() {
+  [ -z "$BG_PID" ] || kill_tree "$BG_PID"
   rm -rf -- "${WORK:?}"
   [ "$DONE" = 1 ] || rm -f -- "${OUT:?}/${NAME:?}.tar.gz" "${OUT:?}/${NAME:?}.restore.sh"
 }
@@ -187,16 +223,21 @@ vsay "Work area: $WORK"
 WARN_FILE=$TMP/warnings
 : >"$WARN_FILE"
 : >"$TMP/secrets"
-MARKER=$TMP/marker
-: >"$MARKER"
+# Modification and change times, as precise as stat can give them.
+if stat -c '%.9Y %.9Z' . >/dev/null 2>&1; then STAT=(stat -c '%.9Y %.9Z')
+elif stat -f '%Fm %Fc' . >/dev/null 2>&1; then STAT=(stat -f '%Fm %Fc')
+else STAT=(stat -c '%Y %Z'); fi
 
 # ---------------------------------------------------------------- git wrappers
 
 # Objects created here go to a scratch store; the source is never written to.
+# unpackLimit=1: fetches keep a pack. Unpacking would write loose objects, and
+# writing one that exists already refreshes the source's file timestamp.
 xgit() {
   git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 \
     -c maintenance.auto=false -c core.splitIndex=false \
-    -c sparse.expectFilesOutsideOfPatterns=true -c core.logAllRefUpdates=false "$@"
+    -c sparse.expectFilesOutsideOfPatterns=true -c core.logAllRefUpdates=false \
+    -c fetch.unpackLimit=1 -c transfer.unpackLimit=1 "$@"
 }
 # In the repository being captured.
 gd() {
@@ -226,6 +267,21 @@ really_exists() {
 
 # Is $1 equal to, or below, one of the SKIP roots?
 SKIP=() RAW=()
+# excluded PATH: matches an --exclude pattern, or is inside a match
+excluded() {
+  local x
+  for x in ${EXCLUDES[@]+"${EXCLUDES[@]}"}; do
+    # shellcheck disable=SC2254
+    case $1 in $x|$x/*) return 0 ;; esac
+  done
+  return 1
+}
+# left_out PATH: an ignored path that --no-ignored or --exclude leaves out
+left_out() {
+  local p=${1#./}
+  if [ $IGNORED = 1 ] && ! excluded "$p"; then return 1; fi
+  gw check-ignore -q -- "$p"
+}
 skipped() {
   local s
   for s in ${SKIP[@]+"${SKIP[@]}"}; do
@@ -244,9 +300,19 @@ gitfile_target() { # DIR - physical path its .git file points to
 # Sort every ".git" below the worktree into: handled elsewhere, a nested
 # repository to queue, or junk to copy verbatim. Fills SKIP and RAW.
 find_nested() {
-  local out=$1 queue=$2 d target root p known
+  local out=$1 queue=$2 d target root p known j=0
   SKIP=() RAW=()
-  (cd "$W_ROOT" && find . -path ./.git -prune -o -name .git -prune -print0) \
+  # Other worktrees of this repository inside this one are scanned on their own.
+  while [ $j -lt ${#WT_ROOT[@]} ]; do
+    d=${WT_ROOT[$j]}
+    if [ "$d" != "$W_ROOT" ] && inside "$d" "$W_ROOT" && [ -d "$d" ]; then
+      [ "$queue" = 0 ] || vsay "./${d#"$W_ROOT"/} is handled as a worktree"
+      SKIP+=("./${d#"$W_ROOT"/}")
+    fi
+    j=$((j + 1))
+  done
+  prune_args
+  (cd "$W_ROOT" && find . \( -path ./.git ${PRUNE[@]+"${PRUNE[@]}"} \) -prune -o -name .git -prune -print0) \
     >"$out/dotgit.z" 2>"$out/find.err" || true
   : >"$out/dotgit"
   while IFS= read -r -d '' p; do
@@ -274,7 +340,7 @@ find_nested() {
          [ "$(abs_dir "$target")" = "$root/.git" ] &&
          [ -z "$(core_worktree "$root/.git")" ]; then
       SKIP+=("$d")
-      if [ $IGNORED = 0 ] && gw check-ignore -q -- "${d#./}"; then continue; fi
+      if left_out "$d"; then continue; fi
       if [ "$queue" = 1 ]; then
         [ -n "$(git config -f "$root/.git/config" --get-regexp '^remote\..*\.url$' || true)" ] ||
           warn "nested repository ${d#./} has no remote; its whole history is included"
@@ -284,7 +350,7 @@ find_nested() {
     fi
     # Not a repository we can re-clone: keep the files as they are.
     SKIP+=("$d")
-    if [ $IGNORED = 0 ] && gw check-ignore -q -- "${d#./}"; then continue; fi
+    if left_out "$d"; then continue; fi
     if [ "$queue" = 0 ]; then :
     elif [ -d "$root/.git" ] && p=$(core_worktree "$root/.git" 2>/dev/null) && [ -n "$p" ]; then
       omit "files of nested repository $root: core.worktree is set to $p (its own directory is copied verbatim)"
@@ -293,6 +359,16 @@ find_nested() {
     fi
     RAW+=("$d")
   done <"$out/dotgit"
+  prune_args
+}
+
+# find arguments that skip everything in SKIP: PRUNE=(-o -path ./a -o ...)
+prune_args() {
+  local s
+  PRUNE=()
+  for s in ${SKIP[@]+"${SKIP[@]}"}; do
+    PRUNE+=(-o -path "$(printf '%s' "$s" | sed 's/[][*?\\]/\\&/g')")
+  done
 }
 
 add_include() {
@@ -306,12 +382,26 @@ add_include() {
 list_converted() {
   local out=$1 line p attr val all=0 last='' hit=0 filtered=0
   case $(gw config core.autocrlf || true) in ''|false) ;; *) all=1 ;; esac
-  gw ls-files -s -z | while IFS= read -r -d '' line; do
-    case $line in 100*' 0'$'\t'*) printf '%s\0' "${line#*$'\t'}" ;; esac
-  done >"$out/regular.z"
+  if ! has_newline "$out/stage.z"; then    # fast path; same result
+    tr '\000' '\n' <"$out/stage.z" | awk '/^100[0-7]* [0-9a-f]+ 0\t/ {sub(/^[^\t]*\t/, ""); print}' |
+      tr '\n' '\000' >"$out/regular.z"
+  else
+    while IFS= read -r -d '' line; do
+      case $line in 100*' 0'$'\t'*) printf '%s\0' "${line#*$'\t'}" ;; esac
+    done <"$out/stage.z" >"$out/regular.z"
+  fi
   [ -s "$out/regular.z" ] || return 0
   gw check-attr -z --stdin text crlf eol ident working-tree-encoding filter <"$out/regular.z" >"$out/attrs.z"
   # "filter" is reported last for each path.
+  if ! has_newline "$out/regular.z"; then
+    tr '\000' '\n' <"$out/attrs.z" | awk -v all=$all '
+      NR % 3 == 1 {p = $0; if (p != last) {last = p; hit = all; filtered = 0}; next}
+      NR % 3 == 2 {attr = $0; next}
+      { if (attr == "filter") { if ($0 != "unspecified" && $0 != "unset") filtered = 1 }
+        else if ($0 != "unspecified" && $0 != "unset") hit = 1
+        if (attr == "filter" && hit && !filtered) print p }' >"$out/cand"
+  fi
+  [ -s "$out/cand" ] || has_newline "$out/regular.z" || return 0
   while IFS= read -r -d '' p && IFS= read -r -d '' attr && IFS= read -r -d '' val; do
     if [ "$p" != "$last" ]; then last=$p hit=$all filtered=0; fi
     case $attr:$val in
@@ -325,7 +415,7 @@ list_converted() {
       *$'\n'*) if [ -e "$W_ROOT/$p" ]; then printf '%s\0' "$p"; fi ;;
       *) printf '%s\n' "$p" >>"$out/cand" ;;
     esac
-  done <"$out/attrs.z"
+  done < <(has_newline "$out/regular.z" && cat "$out/attrs.z")
   [ -s "$out/cand" ] || return 0
   nul_pairs "$out/diff.z" | sed 's/^[A-Z]*  //' | sort >"$out/changed"
   sort "$out/cand" | comm -23 - "$out/changed" >"$out/cand2"
@@ -344,7 +434,7 @@ list_converted() {
 
 # Write the lists describing how a worktree differs from its index.
 list_worktree() {
-  local out=$1 queue=$2 st p line d
+  local out=$1 queue=$2 st p line d f
   mkdir -p "$out"
   W_IDX=$out/index
   # cp -p: git relies on the index mtime to detect racily-clean files.
@@ -358,10 +448,18 @@ list_worktree() {
   gw ls-files -s -z >"$out/stage.z"
   gw ls-files -v -z >"$out/flags.z"
   : >"$out/assume.z"; : >"$out/skipwt.z"
-  while IFS= read -r -d '' line; do
-    case $line in S*|s*) printf '%s\0' "${line#? }" >>"$out/skipwt.z" ;; esac
-    case $line in [a-z]*) printf '%s\0' "${line#? }" >>"$out/assume.z" ;; esac
-  done <"$out/flags.z"
+  if ! has_newline "$out/flags.z"; then    # fast path; same result
+    tr '\000' '\n' <"$out/flags.z" | awk -v s="$out/skipwt" -v a="$out/assume" '
+      /^[Ss]/ {print substr($0, 3) >s}  /^[a-z]/ {print substr($0, 3) >a}'
+    for f in skipwt assume; do
+      [ ! -f "$out/$f" ] || tr '\n' '\000' <"$out/$f" >"$out/$f.z"
+    done
+  else
+    while IFS= read -r -d '' line; do
+      case $line in S*|s*) printf '%s\0' "${line#? }" >>"$out/skipwt.z" ;; esac
+      case $line in [a-z]*) printf '%s\0' "${line#? }" >>"$out/assume.z" ;; esac
+    done <"$out/flags.z"
+  fi
   if [ -s "$out/assume.z" ]; then
     gw update-index --no-assume-unchanged -z --stdin <"$out/assume.z"
   fi
@@ -374,7 +472,7 @@ list_worktree() {
 
   (
     cd "$W_ROOT"
-    exec 3>"$out/unreadable.z" 4>"$out/remove.z" 5>"$out/new.z" 6>"$out/ign.z"
+    exec 3>"$out/unreadable.z" 4>"$out/remove.z" 5>"$out/new.z" 6>"$out/ign.z" 7>"$out/excluded.z"
     while IFS= read -r -d '' st && IFS= read -r -d '' p; do
       printf '%s\0' "$p" >&4
       if [ "$st" = D ] || ! really_exists "$p"; then continue; fi
@@ -395,6 +493,7 @@ list_worktree() {
       while IFS= read -r -d '' p; do
         case $p in */) continue ;; esac
         if skipped "./$p"; then continue; fi
+        if [ ${#EXCLUDES[@]} -gt 0 ] && excluded "$p"; then printf '%s\0' "$p" >&7; continue; fi
         printf '%s\0' "$p" >&6
         add_include "$p"
       done <"$out/ignored.z"
@@ -407,16 +506,18 @@ list_worktree() {
         done
     done
     # Empty directories
-    { find . -name .git -prune -o -type d -empty -print0 2>/dev/null || true; } |
+    { find . \( -name .git ${PRUNE[@]+"${PRUNE[@]}"} \) -prune -o -type d -empty -print0 2>/dev/null || true; } |
       while IFS= read -r -d '' p; do
         if [ "$p" = . ] || skipped "$p"; then continue; fi
-        if [ $IGNORED = 0 ] && gw check-ignore -q -- "${p#./}"; then continue; fi
+        if left_out "$p"; then continue; fi
         printf '%s\0' "$p"
       done
   ) >"$out/include.z"
-  : >"$out/ls"
+  : >"$out/ls"; : >"$out/times"
   if [ -s "$out/include.z" ]; then
     (cd "$W_ROOT" && xargs -0 ls -ldn) <"$out/include.z" >"$out/ls" ||
+      die "a file vanished while reading $W_ROOT; try again"
+    (cd "$W_ROOT" && xargs -0 "${STAT[@]}") <"$out/include.z" >"$out/times" ||
       die "a file vanished while reading $W_ROOT; try again"
   fi
 }
@@ -471,7 +572,7 @@ nul_pairs() {
   done <"$1"
 }
 
-# capture_worktree NUMBER ADMIN_REL ADMIN_DIR ROOT
+# capture_worktree NUMBER ADMIN_REL ADMIN_DIR ROOT PATCH_INDEX
 capture_worktree() {
   local n=$1 rel=$2 tmp dir=$R_DIR/wt/$1 branch f ops total
   W_ADMIN=$3 W_ROOT=$4
@@ -510,7 +611,7 @@ capture_worktree() {
   fi
   cp "$tmp/remove.z" "$dir/remove.z"
   wt_status >"$dir/status"
-  [ $PATCHES = 0 ] || worktree_patches "$n"
+  [ $PATCHES = 0 ] || worktree_patches "$n" "$5"
   if [ $DRY = 0 ] && [ -s "$tmp/include.z" ]; then
     (cd "$W_ROOT" && tar --null --no-recursion -cf "$dir/files.tar" -T "$tmp/include.z") ||
       die "could not archive files in $W_ROOT"
@@ -549,6 +650,8 @@ capture_worktree() {
   show_list "Ignored files, by top-level path" "$tmp/ign.txt" 50
   if [ $IGNORED = 0 ] && [ -s "$tmp/ignored.z" ]; then
     printf '    Ignored files left out: %s\n' "$(count_nul "$tmp/ignored.z")"
+  elif [ -s "$tmp/excluded.z" ]; then
+    printf '    Ignored files left out by --exclude: %s\n' "$(count_nul "$tmp/excluded.z")"
   fi
 }
 
@@ -580,9 +683,11 @@ ref_patches() {
     i=$((i + 1))
   done
   : >"$t/pdone"
+  # Only tips that are unpushed commits.
+  awk 'NR == FNR {u[$1]; next} $1 in u' "$t/pack.list" "$t/ptips" >"$t/ptips.u"
+  cut -d' ' -f1 "$t/ptips.u" | gd cat-file --batch-check='%(objecttype)' | paste -d ' ' - "$t/ptips.u" |
+    sed -n 's/^commit //p' >"$t/ptips"
   while read -r sha name; do
-    grep -qx "$sha" "$t/pack.list" || continue
-    [ "$(gd cat-file -t "$sha")" = commit ] || continue
     if k=$(grep "^$sha " "$t/pdone"); then
       printf '%s: same as %s\n\n' "$name" "${k#* }" >>"$dir/INDEX.txt"
       continue
@@ -638,7 +743,7 @@ ref_patches() {
 }
 
 # Uncommitted changes to tracked files. (Untracked files are kept whole.)
-worktree_patches() { # NUMBER
+worktree_patches() { # NUMBER INDEX
   local dir=$R_DIR/patches f=worktree-$1 head k
   if head=$(gw rev-parse -q --verify HEAD); then :; else head=$(gd hash-object -t tree /dev/null); fi
   gw diff-index --cached "${DIFF_OPTS[@]}" "$head" -- >"$dir/$f.staged.diff" || patch_failed "$f"
@@ -649,7 +754,7 @@ worktree_patches() { # NUMBER
     if keep_patch "$dir/${f%%:*}"; then k="$k$(printf '  %-11s %s' "${f#*:}" "${f%%:*}")"$'\n'; fi
   done
   if [ -n "$k" ]; then
-    printf 'Uncommitted changes in worktree %s\n%s\n' "$(cat "$R_DIR/wt/$1/path")" "$k" >>"$dir/INDEX.txt"
+    printf 'Uncommitted changes in worktree %s\n%s\n' "$(cat "$R_DIR/wt/$1/path")" "$k" >>"$2"
   fi
 }
 
@@ -780,11 +885,26 @@ capture_objects() {
   fi
 
   # rev-list only excludes whole commits; also drop individual files and trees
-  # that occur anywhere in fetchable history.
+  # that occur anywhere in fetchable history. That walk covers all of it, so
+  # it runs in the background while worktrees are scanned.
+  rm -f -- "${t:?}/remote.status"
+  if [ -s "$t/local" ] && [ -s "$t/base" ] && [ $FAST_OBJECTS = 0 ]; then
+    vsay "Walking fetchable history in the background"
+    ( if walk --objects --stdin <"$t/base" 2>/dev/null | cut -d' ' -f1 | sort -u >"$t/remote"
+      then echo 0; else echo 1; fi >"$t/remote.status" ) &
+    BG_PID=$!
+  elif [ -s "$t/local" ] && [ -s "$t/base" ]; then
+    vsay "Not walking fetchable history (--fast-objects)"
+  fi
+}
+
+finish_objects() {
+  local t=$1
   cp "$t/local" "$t/pack.list"
-  if [ -s "$t/local" ] && [ -s "$t/base" ]; then
-    if walk --objects --stdin <"$t/base" >"$t/remote.raw" 2>/dev/null; then
-      cut -d' ' -f1 "$t/remote.raw" | sort -u >"$t/remote"
+  if [ -n "$BG_PID" ]; then
+    wait "$BG_PID" || true
+    BG_PID=''
+    if [ "$(cat "$t/remote.status" 2>/dev/null)" = 0 ]; then
       comm -23 "$t/local" "$t/remote" >"$t/pack.list"
     else
       warn "${R_LABEL}: some advertised objects are incomplete locally; the pack may hold a few fetchable files"
@@ -975,12 +1095,13 @@ summarize_repo() {
   [ ! -f "$R_DIR/shallow" ] || printf '  Shallow clone\n'
   [ ! -f "$R_DIR/partial" ] || printf '  Partial clone\n'
 
-  gd for-each-ref --format='%(objectname) %(refname) %(upstream:short)' refs/heads >"$t/heads"
+  gd for-each-ref --format='%(objectname) %(refname) %(upstream:short)' refs/heads |
+    awk -v list="$t/pack.list" 'BEGIN {while ((getline k < list) > 0) u[k]} {print ($1 in u), $0}' >"$t/heads"
   printf '  Local branches (%s):\n' "$(count_lines "$t/heads")"
   sed 's/^/^/' "$t/base" >"$t/neg"
-  while read -r sha ref up; do
+  while read -r k sha ref up; do
     n=0 extra=''
-    if grep -qx "$sha" "$t/pack.list"; then
+    if [ "$k" = 1 ]; then
       n=$(walk --count "$sha" --stdin <"$t/neg")
       extra=" - $n unpushed commit(s)"
     fi
@@ -1072,14 +1193,19 @@ capture_repo() {
   capture_objects "$t"
   capture_gitdir "$t"
   check_config
-  summarize_repo "$t" >"$t/summary"
-  [ $PATCHES = 0 ] || ref_patches "$t"
+  [ $PATCHES = 0 ] || mkdir -p "$R_DIR/patches"
+  : >"$t/wt.summary"; : >"$t/wt.index"
   w=0
   while [ $w -lt ${#WT_ADMIN[@]} ]; do
-    capture_worktree $w "${WT_REL[$w]}" "${WT_ADMIN[$w]}" "${WT_ROOT[$w]}" >>"$t/summary"
+    capture_worktree $w "${WT_REL[$w]}" "${WT_ADMIN[$w]}" "${WT_ROOT[$w]}" "$t/wt.index" >>"$t/wt.summary"
     w=$((w + 1))
   done
+  finish_objects "$t"
+  summarize_repo "$t" >"$t/summary"
+  cat "$t/wt.summary" >>"$t/summary"
   if [ $PATCHES = 1 ]; then
+    ref_patches "$t"
+    cat "$t/wt.index" >>"$R_DIR/patches/INDEX.txt"
     if [ -s "$R_DIR/patches/INDEX.txt" ]; then
       n=$(find "$R_DIR/patches" -type f ! -name INDEX.txt | wc -l | tr -d ' ')
       if [ $VERBOSE = 1 ]; then
@@ -1114,14 +1240,24 @@ check_unchanged() {
       W_ADMIN=${WT_ADMIN[$w]} W_ROOT=${WT_ROOT[$w]}
       if [ -d "$W_ROOT" ]; then
         list_worktree "$t/wt$w.again" 0
-        for p in remove.z include.z ls stage.z flags.z; do
-          cmp -s "$t/wt$w/$p" "$t/wt$w.again/$p" || die "$W_ROOT changed during the backup; try again"
+        # Times as recorded, not compared with the clock, which may be
+        # corrected meanwhile (often, under WSL). For the same reason ls is
+        # compared without dates: it shows the year for files in the future.
+        for p in "$t/wt$w" "$t/wt$w.again"; do
+          awk '{$6 = $7 = $8 = ""; print}' "$p/ls" >"$p/ls.nodate"
         done
-        (cd "$W_ROOT" && while IFS= read -r -d '' p; do
-          if [ -f "$p" ] && [ ! -L "$p" ] && [ "$p" -nt "$MARKER" ]; then
-            die "$W_ROOT/$p changed during the backup; try again"
+        for p in remove.z include.z ls.nodate times stage.z flags.z; do
+          cmp -s "$t/wt$w/$p" "$t/wt$w.again/$p" && continue
+          # Name the first difference.
+          if [ "$p" = times ]; then
+            p=$(paste -d ' ' "$t/wt$w/$p" "$t/wt$w.again/$p" | awk '$1 != $3 || $2 != $4 {print NR; exit}')
+            p=$(tr '\n\000' '?\n' <"$t/wt$w/include.z" | sed -n "${p}p")
+          else
+            p=$(diff <(tr '\000' '\n' <"$t/wt$w/$p") <(tr '\000' '\n' <"$t/wt$w.again/$p") |
+              sed -n 's/^[<>] //p' | head -n 1 | sed -E 's#^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +\./#./#')
           fi
-        done <"$t/wt$w/include.z")
+          die "$W_ROOT changed during the backup (first: ${p#./}); try again. --exclude can leave out ignored files that change all the time, such as logs"
+        done
       fi
       w=$((w + 1))
     done
@@ -1138,8 +1274,12 @@ while [ $i -lt ${#Q_KIND[@]} ]; do    # the queue grows as we go
   capture_repo $i
   i=$((i + 1))
 done
-vsay "Checking that nothing changed meanwhile"
-check_unchanged
+if [ $RECHECK = 1 ]; then
+  vsay "Checking that nothing changed meanwhile"
+  check_unchanged
+else
+  vsay "Not checking that nothing changed meanwhile (--no-recheck)"
+fi
 
 repo_vars 0
 {
@@ -1150,7 +1290,7 @@ Created:     $(date '+%Y-%m-%d %H:%M:%S %z') by $PROG $VERSION
 Source:      $(uname -n):$TOP
 Origin:      $(gd remote get-url "$ORIGIN" | redact)
 System:      $(uname -s), $(git --version)
-Options:     ignored files: $([ $IGNORED = 1 ] && echo included || echo left out); reflogs: $([ $REFLOGS = 1 ] && echo included || echo left out)$([ $OFFLINE = 0 ] || echo '; OFFLINE (remotes not contacted)')
+Options:     ignored files: $([ $IGNORED = 1 ] && echo included || echo left out)$([ ${#EXCLUDES[@]} = 0 ] || printf ' (except --exclude %s)' "${EXCLUDES[*]}"); reflogs: $([ $REFLOGS = 1 ] && echo included || echo left out)$([ $OFFLINE = 0 ] || echo '; OFFLINE (remotes not contacted)')$([ $FAST_OBJECTS = 0 ] || echo '; fast objects (the pack may hold files the remotes have)')$([ $RECHECK = 1 ] || echo '; NOT rechecked for changes made during the backup')
 Local files: $(human "$TOTAL_BYTES") before compression
 
 To restore:  ./$NAME.restore.sh [TARGET_DIR]
@@ -1644,7 +1784,9 @@ say "Writing archive..."
 restore_script '' >"$STAGE/restore.sh"
 chmod 700 "$STAGE/restore.sh"
 # The summary comes first so it can be listed without reading everything.
-(cd "$WORK" && tar -czf "$OUT/$NAME.tar.gz" "$NAME/SUMMARY.txt" "$NAME/restore.sh" "$NAME/repos") ||
+if command -v pigz >/dev/null; then gz=pigz; else gz=gzip; fi
+vsay "Compressing with $gz -$LEVEL"
+(cd "$WORK" && tar -cf - "$NAME/SUMMARY.txt" "$NAME/restore.sh" "$NAME/repos" | "$gz" -n -$LEVEL >"$OUT/$NAME.tar.gz") ||
   die "could not write the archive"
 restore_script "$(sha256 "$OUT/$NAME.tar.gz")" >"$OUT/$NAME.restore.sh"
 chmod 700 "$OUT/$NAME.restore.sh"
