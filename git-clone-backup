@@ -35,6 +35,7 @@ Options:
                         used with --work-tree: back it up without those files
       --allow-secrets   do not ask before archiving likely credentials
       --verify          restore into a temporary directory and compare
+  -v, --verbose         explain each step and list every file (on stderr)
   -n, --dry-run         print the summary; keep nothing
   -h, --help            show this help
       --version         show the version
@@ -57,6 +58,16 @@ WARN_FILE='' INCOMPLETE=0
 warn() { say "$PROG: warning: $*"; printf '%s\n' "$*" | redact >>"$WARN_FILE"; }
 omit() { INCOMPLETE=1; warn "NOT BACKED UP: $*"; }
 
+# Verbose messages; never to stdout, which can be a summary.
+vsay() {
+  [ "$VERBOSE" = 1 ] || return 0
+  printf '[%4ds] %s\n' "$SECONDS" "$*" | redact | clean_text >&2
+}
+vlist() { # LABEL NUL-LIST
+  [ "$VERBOSE" = 1 ] || return 0
+  nul_lines "$2" | sed "s#^\\./##; s#^#        $1: #" | clean_text >&2
+}
+
 abs_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
 
 # relpath FROM TO - both absolute and physical
@@ -75,7 +86,7 @@ inside() { [ "$1" = "$2" ] || [ "${1#"${2%/}"/}" != "$1" ]; }   # inside PATH DI
 
 # ---------------------------------------------------------------- options
 
-OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 PATCHES=1 OFFLINE=0 GIT_DATA_ONLY=0 SECRETS=0 VERIFY=0 DRY=0
+OUT='' ORIGIN=origin REPO='' IGNORED=1 REFLOGS=1 PATCHES=1 OFFLINE=0 GIT_DATA_ONLY=0 SECRETS=0 VERIFY=0 DRY=0 VERBOSE=0
 set_repo() { [ -z "$REPO" ] || die "too many arguments"; REPO=$1; }
 while [ $# -gt 0 ]; do
   case $1 in
@@ -91,6 +102,7 @@ while [ $# -gt 0 ]; do
     --allow-secrets) SECRETS=1 ;;
     --verify) VERIFY=1 ;;
     -n|--dry-run) DRY=1 ;;
+    -v|--verbose) VERBOSE=1 ;;
     -h|--help) usage; exit 0 ;;
     --version) echo "$PROG $VERSION"; exit 0 ;;
     -*) die "unknown option: $1 (try --help)" ;;
@@ -168,6 +180,10 @@ trap 'exit 143' TERM HUP
 STAGE=$WORK/$NAME
 TMP=$WORK/tmp
 mkdir -p "$STAGE/repos" "$TMP/empty"
+vsay "$PROG $VERSION, $(git --version), bash $BASH_VERSION, $(uname -s)"
+vsay "Repository: ${main_root:-(bare)}"
+vsay "Git directory: $common"
+vsay "Work area: $WORK"
 WARN_FILE=$TMP/warnings
 : >"$WARN_FILE"
 : >"$TMP/secrets"
@@ -249,7 +265,11 @@ find_nested() {
       for p in "${OWNED[@]}"; do
         if [ "$p" = "$target" ]; then known=1; fi
       done
-      if [ $known = 1 ]; then SKIP+=("$d"); continue; fi
+      if [ $known = 1 ]; then
+        [ "$queue" = 0 ] || vsay "$d is handled as a submodule or worktree"
+        SKIP+=("$d")
+        continue
+      fi
     elif target=$(git -C "$root" rev-parse --absolute-git-dir 2>/dev/null) &&
          [ "$(abs_dir "$target")" = "$root/.git" ] &&
          [ -z "$(core_worktree "$root/.git")" ]; then
@@ -477,7 +497,10 @@ capture_worktree() {
     return 0
   fi
   : >"$dir/present"
+  vsay "Scanning worktree $W_ROOT"
   list_worktree "$tmp" 1
+  vsay "Saving $(count_nul "$tmp/include.z") files; $(count_nul "$tmp/remove.z") tracked paths differ from the index"
+  vlist file "$tmp/include.z"
   if [ -s "$tmp/unreadable.z" ]; then
     nul_lines "$tmp/unreadable.z" >"$tmp/unreadable"
     omit "$(count_lines "$tmp/unreadable") unreadable file(s) in $W_ROOT, first: $(head -1 "$tmp/unreadable")"
@@ -644,6 +667,7 @@ find_baseline() {
       /*|./*|../*|file://*) warn "remote '$r' of ${R_LABEL} is a local path; restoring needs it to still exist: $url" ;;
     esac
     f=$t/ls.$(count_lines "$R_DIR/remotes")
+    vsay "Asking remote '$r' ($url) what it has"
     if [ $OFFLINE = 1 ]; then
       gd for-each-ref --format='%(objectname)%09%(refname)' "refs/remotes/$r/" >"$f"
     elif ! gd ls-remote "$r" >"$f" 2>"$t/err" </dev/null; then
@@ -655,6 +679,7 @@ find_baseline() {
       : >"$f"
       continue
     fi
+    vsay "Remote '$r' has $(count_lines "$f") refs"
     { grep -v '\^{}$' "$f" || true; } | cut -f1 >>"$t/base.all"
     if [ "$R_KIND" = top ] && [ "$r" = "$ORIGIN" ]; then cp "$f" "$t/ls.origin"; fi
     printf '%s\t%s\n' "$f" "$r" >>"$t/ls.map"
@@ -723,11 +748,13 @@ capture_objects() {
       cat "$t/weak" >>"$t/tips"
     else
       while IFS= read -r sha; do
-        if echo "$sha" | complete "$t"; then echo "$sha" >>"$t/tips"; fi
+        if echo "$sha" | complete "$t"; then echo "$sha" >>"$t/tips"
+        else vsay "Ignoring $sha (from operation state): its history is incomplete"; fi
       done <"$t/weak"
     fi
   fi
 
+  vsay "Comparing $(count_lines "$t/tips") local tips with $(count_lines "$t/base") remote ones"
   local_objects "$t" || die "${R_LABEL} has missing or corrupt objects (try git fsck)"
 
   # If something looks unpushed, fetch remote refs we lack (into the scratch
@@ -763,6 +790,7 @@ capture_objects() {
       warn "${R_LABEL}: some advertised objects are incomplete locally; the pack may hold a few fetchable files"
     fi
   fi
+  vsay "$(count_lines "$t/local") objects in unpushed commits and the index; $(count_lines "$t/pack.list") of them are in no remote"
   if [ -s "$t/pack.list" ]; then
     gd pack-objects -q --stdout <"$t/pack.list" >"$R_DIR/objects.pack" || die "pack-objects failed"
   fi
@@ -774,6 +802,7 @@ capture_objects() {
   } | sort -u >"$t/need"
   comm -23 "$t/need" "$t/pack.list" >"$R_DIR/prereqs"
   if [ ${#MISSING[@]} -gt 0 ]; then : >"$R_DIR/partial"; fi
+  vsay "Restoring will need $(count_lines "$R_DIR/prereqs") objects from the remotes"
   capture_lfs "$t"
 }
 
@@ -797,6 +826,7 @@ capture_lfs() {
     if [ -f "$R_GITDIR/$p" ]; then printf '%s\0' "$p" >>"$t/lfs.z"
     else omit "${R_LABEL}: LFS object $oid of an unpushed file is not in local storage"; fi
   done <"$t/small"
+  vlist 'LFS object' "$t/lfs.z"
   if [ -s "$t/lfs.z" ]; then
     (cd "$R_GITDIR" && tar --null --no-recursion -cf "$R_DIR/lfs.tar" -T "$t/lfs.z") || die "could not archive LFS objects"
   fi
@@ -828,6 +858,8 @@ capture_gitdir() {
     done
     if [ $REFLOGS = 0 ] && [ -f logs/refs/stash ]; then printf './logs/refs/stash\0'; fi
   ) >"$t/gitdir.z"
+  vsay "Saving $(count_nul "$t/gitdir.z") entries from $R_GITDIR"
+  vlist 'git data' "$t/gitdir.z"
   (cd "$R_GITDIR" && tar --null --no-recursion -cf "$R_DIR/gitdir.tar" -T "$t/gitdir.z") ||
     die "could not archive $R_GITDIR"
 }
@@ -861,6 +893,7 @@ capture_refs() { # OUT_REFS OUT_SYMREFS
 Q_KIND=() Q_GITDIR=() Q_ROOT=() Q_OWNER=() Q_REL=()
 OWNED=()          # git directories (incl. worktree admin dirs) we handle
 enqueue() {
+  [ "$1" = top ] || vsay "Found $1 repository: ${3:-$2 (not checked out)}"
   Q_KIND+=("$1") Q_GITDIR+=("$2") Q_ROOT+=("$3") Q_OWNER+=("$4") Q_REL+=("$5")
   OWNED+=("$2")
 }
@@ -1049,6 +1082,10 @@ capture_repo() {
   if [ $PATCHES = 1 ]; then
     if [ -s "$R_DIR/patches/INDEX.txt" ]; then
       n=$(find "$R_DIR/patches" -type f ! -name INDEX.txt | wc -l | tr -d ' ')
+      if [ $VERBOSE = 1 ]; then
+        vsay "Wrote $n patches"
+        find "$R_DIR/patches" -type f ! -name INDEX.txt | sed 's#.*/#        patch: #' | sort >&2
+      fi
       printf '  Fallback patches: %s files, %s\n' "$n" \
         "$(human "$(find "$R_DIR/patches" -type f -exec cat {} + | wc -c)")" >>"$t/summary"
       clean_text <"$R_DIR/patches/INDEX.txt" >"$t/index" && cat "$t/index" >"$R_DIR/patches/INDEX.txt"
@@ -1101,6 +1138,7 @@ while [ $i -lt ${#Q_KIND[@]} ]; do    # the queue grows as we go
   capture_repo $i
   i=$((i + 1))
 done
+vsay "Checking that nothing changed meanwhile"
 check_unchanged
 
 repo_vars 0
@@ -1186,6 +1224,7 @@ Linked worktrees are placed at the same position relative to TARGET_DIR.
   --patches DIR   write the changes to DIR as patches and files, and exit
                   (no cloning; nothing is contacted)
   --summary       print what the backup contains, and exit
+  -v, --verbose   explain each step and list every file
   -h, --help      show this help
 
 If a remote no longer has history the backup builds on, that repository is
@@ -1198,9 +1237,14 @@ EOF
 }
 die() { printf 'restore: error: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*" >&2; }
+clean_text() { sed -E 's#(://)[^/@[:space:]]+@#\1***@#g' | tr '\001-\010\013-\037\177' '?'; }
+vsay() {
+  [ "$VERBOSE" = 1 ] || return 0
+  printf '[%4ds] %s\n' "$SECONDS" "$*" | clean_text >&2
+}
 abs_dir() { (cd -- "$1" 2>/dev/null && pwd -P); }
 
-TARGET='' SUMMARY=0 PATCHES=''
+TARGET='' SUMMARY=0 PATCHES='' VERBOSE=0
 ARCHIVE=$(cd -- "$(dirname -- "$0")" && pwd -P)/$NAME.tar.gz
 while [ $# -gt 0 ]; do
   case $1 in
@@ -1209,6 +1253,7 @@ while [ $# -gt 0 ]; do
     --patches) [ $# -ge 2 ] || die "--patches needs a directory"; PATCHES=$2; shift ;;
     --patches=*) PATCHES=${1#*=} ;;
     --summary) SUMMARY=1 ;;
+    -v|--verbose) VERBOSE=1 ;;
     -h|--help) usage; exit 0 ;;
     -*) die "unknown option: $1" ;;
     *) [ -z "$TARGET" ] || die "too many arguments"; TARGET=$1 ;;
@@ -1275,11 +1320,20 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
+vsay "$(git --version), bash $BASH_VERSION, $(uname -s)"
+[ -z "$ARCHIVE_SHA256" ] || vsay "Checksum matches"
+vsay "Unpacking $ARCHIVE to $WORK"
 tar -xzf "$ARCHIVE" -C "$WORK" || die "cannot unpack $ARCHIVE"
 B=$WORK/$NAME/repos
 mkdir -p "$WORK/empty"
 
-untar() { tar -xpf "$1" -C "$2" --no-same-owner; }
+untar() {
+  if [ "$VERBOSE" = 1 ]; then
+    vsay "Unpacking into $2"
+    tar -tf "$1" | sed 's#^\./##; s#^#        #' | clean_text >&2
+  fi
+  tar -xpf "$1" -C "$2" --no-same-owner
+}
 
 # write_patches REPO DEST - everything in the backup that needs no remote
 write_patches() {
@@ -1371,7 +1425,11 @@ missing_prereqs() {
   (export GIT_NO_LAZY_FETCH=1; gd cat-file --batch-check='%(objectname) %(objecttype)') <"$R/prereqs" |
     awk '$2 == "missing" {print $1}'
 }
-fetch_shas() { gd fetch -q --no-tags --no-write-fetch-head --refmap= --no-recurse-submodules "$@" 2>/dev/null; }
+fetch_shas() {
+  gd fetch -q --no-tags --no-write-fetch-head --refmap= --no-recurse-submodules "$@" 2>"$WORK/err" && return 0
+  if [ "$VERBOSE" = 1 ]; then clean_text <"$WORK/err" >&2; fi
+  return 1
+}
 
 repo_paths() {
   R=$1 ROOT=''
@@ -1417,6 +1475,7 @@ restore_repo() {
   repo_paths "$1"
   printf '%s' "$GD" >"$R/gd"
   mkdir -p "$BASE" "$GD"
+  vsay "Creating $(cat "$R/kind") repository in $GD"
   # A bare init puts the git directory exactly at $GD; config is replaced below.
   f=files
   [ ! -f "$R/reftable" ] || f=reftable
@@ -1445,6 +1504,7 @@ restore_repo() {
   # 1. Clone: get everything the remotes supply.
   while IFS= read -r r; do
     say "Fetching $r for $BASE"
+    vsay "URL: $(gd remote get-url "$r" 2>/dev/null || true)"
     if ! gd fetch -q --update-head-ok --no-write-fetch-head --no-recurse-submodules "$r" </dev/null; then
       say "restore: warning: could not fetch from '$r'"
       UNREACHABLE=1
@@ -1454,6 +1514,7 @@ restore_repo() {
   if [ -s "$WORK/miss" ]; then
     # Not on a configured branch any more: ask for the commits by name.
     while IFS= read -r r; do
+      vsay "Asking '$r' for $(wc -l <"$WORK/miss" | tr -d ' ') needed objects that no branch or tag provided"
       fetch_shas --stdin "$r" <"$WORK/miss" ||
         while IFS= read -r sha; do fetch_shas "$r" "$sha" </dev/null || true; done <"$WORK/miss"
       missing_prereqs >"$WORK/miss.new"
@@ -1469,9 +1530,13 @@ restore_repo() {
     return 0
   fi
 
+  vsay "All $(wc -l <"$R/prereqs" | tr -d ' ') needed objects are there"
+
   # 2. Objects and refs that exist only in the backup.
+  [ ! -f "$R/objects.pack" ] || vsay "Adding $(wc -c <"$R/objects.pack" | tr -d ' ') bytes of objects from the backup"
   if [ -f "$R/objects.pack" ]; then gd index-pack --stdin <"$R/objects.pack" >/dev/null; fi
   [ ! -f "$R/shallow" ] || cat "$R/shallow" >"$GD/shallow"
+  vsay "Setting $(wc -l <"$R/refs" | tr -d ' ') refs"
   if [ -f "$R/reftable" ]; then
     # The tables hold all refs and reflogs; step 3 puts the saved ones in place.
     rm -rf -- "${GD:?}/reftable"
@@ -1524,6 +1589,7 @@ restore_repo() {
   done
 
   # 5. Nothing may be missing.
+  vsay "Checking that every object is there"
   k=--objects
   [ ! -f "$R/partial" ] || k=--missing=allow-any
   gd rev-list --objects "$k" --all --reflog --indexed-objects --quiet || die "objects are missing in $BASE"
@@ -1533,6 +1599,7 @@ i=0
 while [ -d "$B/$i" ]; do restore_repo "$B/$i"; i=$((i + 1)); done
 
 # Compare with what was recorded.
+vsay "Comparing refs and status with the backup"
 DIFFS=0
 differs() { DIFFS=1; say "restore: DIFFERENCE: $1"; head -n 20 "$WORK/diff" >&2; }
 i=0
@@ -1590,7 +1657,9 @@ if [ $VERIFY = 1 ]; then
   IFS=/ read -r -a parts <<<"$TOP"
   for _ in "${parts[@]}"; do deep=$deep/d; done
   mkdir -p "$deep"
-  TMPDIR=$WORK "$OUT/$NAME.restore.sh" "$deep/$(basename "$TOP")" </dev/null || die "verification failed; backup removed"
+  verify_opts=()
+  [ $VERBOSE = 0 ] || verify_opts=(--verbose)
+  TMPDIR=$WORK "$OUT/$NAME.restore.sh" ${verify_opts[@]+"${verify_opts[@]}"} "$deep/$(basename "$TOP")" </dev/null || die "verification failed; backup removed"
 fi
 DONE=1
 say ""

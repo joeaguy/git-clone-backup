@@ -13,6 +13,8 @@ git-clone-backup -n ~/proj/thing          # just show what would be saved
 ./thing-DATE.restore.sh --patches DIR     # just give me the changes as patches
 ```
 
+Add `-v` to either command to see each step and every file.
+
 Keep the two files together. (The archive also holds a copy of the script and
 `SUMMARY.txt`.) Run `git-clone-backup --help` for all options.
 
