@@ -493,6 +493,31 @@ t_patches_unborn_root() {  # nothing to build on
   git apply "$D/pp/0/patches/worktree-0.staged.diff"; ok test -f q
 }
 
+t_verbose() {
+  new_clone "$1"; git checkout -q -b topic; commit new local; echo d >a; git stash -q; echo u >"unt file"
+  printf x >"$(printf 'esc\033[31m')"
+  git config remote.origin.pushurl https://user:SEKRIT@example.invalid/x
+  git remote add dead https://user:SEKRIT@localhost:1/x
+  "$SH" "$TOOL" -n . >"$D/plain" 2>/dev/null
+  "$SH" "$TOOL" -n -v . >"$D/dry" 2>"$D/err" || { cat "$D/err"; fail "dry run"; }
+  ok diff <(grep -v '^Created\|20[0-9]*-[0-9]*' "$D/plain") <(grep -v '^Created\|20[0-9]*-[0-9]*' "$D/dry")   # stdout is unaffected
+  ok grep -q 'file: unt file' "$D/err"
+  git remote remove dead
+  backup --allow-secrets --verbose --verify
+  for x in "Remote 'origin' has" 'in no remote' 'file: unt file' 'git data: HEAD' 'patch: 001-heads-topic.mbox' \
+           'patch: stash-0.diff' 'Creating top repository' 'Comparing refs'; do
+    grep -q -- "$x" "$D/log" || { cat "$D/log"; fail "missing: $x"; }
+  done
+  "$SH" "$SCRIPT" -v "$D/dst/deep/clone" >"$D/rout" 2>"$D/rlog" || { cat "$D/rlog"; fail "restore -v"; }
+  [ ! -s "$D/rout" ] || fail "restore wrote to stdout"
+  ok grep -q 'Checksum matches' "$D/rlog"; ok grep -q '  unt file' "$D/rlog"
+  ! grep -q SEKRIT "$D/log" "$D/err" "$D/rlog" || fail "secret printed"
+  ! grep -q "$(printf '\033')" "$D/log" "$D/rlog" || fail "escape printed"
+  same clone
+  rm -rf "$D/dst/deep/clone"; restore
+  ! grep -q '^\[' "$D/rlog" || fail "verbose output without -v"
+}
+
 refused() { # PATTERN [args...]
   local pat=$1; shift
   if "$SH" "$TOOL" -o "$D/out" "$@" >"$D/log" 2>&1; then fail "not refused"; fi
